@@ -152,6 +152,7 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
 
     ValidateHugePageMode(use_1g_huge_pages_, num_bytes_, data_op_engine_type_);
     num_device_aiv_ = GetDeviceNumAiv();
+#if 0  // notify-fault-analysis: skip both SHMEM initialization paths.
     try {
         if (use_1g_huge_pages_) {
             // The fixed prefix owns the workspace; the tail owns comm metadata
@@ -167,6 +168,8 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
         DestroyNoThrow();
         throw std::runtime_error("failed to initialize CANN SHMEM transport '" + transport_ + "': " + error.what());
     }
+#endif
+    TORCH_CHECK(shmem_->Initialized(), "notify-fault-analysis: SHMEM initialization skipped");
     initialized_ = true;
     try {
         AllocateCommMeta();
