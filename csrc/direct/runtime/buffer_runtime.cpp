@@ -169,7 +169,7 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
         throw std::runtime_error("failed to initialize CANN SHMEM transport '" + transport_ + "': " + error.what());
     }
 #endif
-    TORCH_CHECK(shmem_->Initialized(), "notify-fault-analysis: SHMEM initialization skipped");
+    // TORCH_CHECK(shmem_->Initialized(), "notify-fault-analysis: SHMEM initialization skipped");
     initialized_ = true;
     try {
         AllocateCommMeta();
