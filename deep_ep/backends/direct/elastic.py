@@ -7,6 +7,8 @@ import os
 from contextlib import contextmanager, nullcontext
 from typing import Any, List, Optional, Tuple, Union
 
+from deep_ep.utils.api_statistics import initialize_api_statistics, record_native
+
 from ._native import get_native_class, load_native_module
 from .buffer import (
     _BOOTSTRAP_LOCK,
@@ -376,6 +378,7 @@ class ElasticBuffer:
         # Match the V2 initialization visibility contract on the communication
         # stream. The native barrier kernel is shared by the direct resource layer.
         self.barrier(use_comm_stream=True, with_cpu_sync=True)
+        initialize_api_statistics()
 
     @property
     def udma_auto_policy(self):
@@ -895,10 +898,12 @@ class ElasticBuffer:
                     if getattr(load_native_module(), "fused_layout_notify_version", 0) != 2:
                         raise RuntimeError("rebuild both native and device libraries for fused layout notify")
                     if host_prep == "1":
-                        num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank = (
-                            self._native.allocate_dispatch_layout(
-                                resolved_topk_idx, resolved_num_experts, allocation_stream_id
-                            )
+                        num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank = record_native(
+                            "get_dispatch_layout",
+                            self._native.allocate_dispatch_layout,
+                            resolved_topk_idx,
+                            resolved_num_experts,
+                            allocation_stream_id,
                         )
                     else:
                         with _use_comm_stream(allocation_stream):
@@ -923,8 +928,13 @@ class ElasticBuffer:
                         _,
                         num_tokens_per_expert,
                         is_token_in_rank,
-                    ) = self._native.get_dispatch_layout_v2_simt(
-                        resolved_topk_idx, resolved_num_experts, resolved_num_sms, allocation_stream_id
+                    ) = record_native(
+                        "get_dispatch_layout",
+                        self._native.get_dispatch_layout_v2_simt,
+                        resolved_topk_idx,
+                        resolved_num_experts,
+                        resolved_num_sms,
+                        allocation_stream_id,
                     )
                 else:
                     (
@@ -932,7 +942,13 @@ class ElasticBuffer:
                         _,
                         num_tokens_per_expert,
                         is_token_in_rank,
-                    ) = self._native.get_dispatch_layout(resolved_topk_idx, resolved_num_experts, allocation_stream_id)
+                    ) = record_native(
+                        "get_dispatch_layout",
+                        self._native.get_dispatch_layout,
+                        resolved_topk_idx,
+                        resolved_num_experts,
+                        allocation_stream_id,
+                    )
                 rank_prefix_matrix = None
                 channel_prefix_matrix = None
             config = Config(
@@ -974,12 +990,18 @@ class ElasticBuffer:
                     if getattr(load_native_module(), "dispatch_metadata_output_version", 0) != 2:
                         raise RuntimeError("rebuild host and kernels for cached metadata output experiments")
                     extra = (handle._dispatch_layout[5], not do_expand)
-                result = self._native.intranode_dispatch_with_plan(
-                    *dispatch_args, policy.native_plan() if policy else [], *extra
+                result = record_native(
+                    "intranode_dispatch",
+                    self._native.intranode_dispatch_with_plan,
+                    *dispatch_args,
+                    policy.native_plan() if policy else [],
+                    *extra,
                 )
                 public_handle = None
             elif host_entry:
-                result, public_handle, is_token_in_rank = self._native.intranode_dispatch_from_topk(
+                result, public_handle, is_token_in_rank = record_native(
+                    "intranode_dispatch",
+                    self._native.intranode_dispatch_from_topk,
                     x_tensor,
                     x_scales,
                     kernel_topk_idx,
@@ -1000,8 +1022,12 @@ class ElasticBuffer:
                 )
             else:
                 # Expand writes the final expert prefix before this API returns.
-                result, public_handle = self._native.intranode_dispatch_with_handle(
-                    *dispatch_args, do_expand, policy.native_plan() if policy else []
+                result, public_handle = record_native(
+                    "intranode_dispatch",
+                    self._native.intranode_dispatch_with_handle,
+                    *dispatch_args,
+                    do_expand,
+                    policy.native_plan() if policy else [],
                 )
             (
                 recv_x,
@@ -1270,7 +1296,9 @@ class ElasticBuffer:
                     single_source_slots,
                     rank_prefix_matrix if single_source_slots is not None else None,
                 )
-            epilogue = self._native._intranode_combine_begin(
+            epilogue = record_native(
+                "intranode_combine",
+                self._native._intranode_combine_begin,
                 combine_x,
                 combine_topk_weights,
                 bias_0,
