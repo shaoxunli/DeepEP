@@ -409,6 +409,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         return;
     }
 
+    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
         CombineUdmaImpl<bfloat16_t>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
@@ -418,7 +419,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
+    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_kernel_do(
@@ -444,6 +445,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         return;
     }
 
+    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
         CombineUdmaImpl<bfloat16_t, true, false>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
@@ -453,7 +455,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
+    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void direct_combine_udma_comm_trace_kernel(
@@ -468,6 +470,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         return;
     }
 
+    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
         CombineUdmaImpl<bfloat16_t, true, false, 0, ascend_deepep::udma::DispatchDeviceTrace>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
@@ -477,7 +480,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
+    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_comm_kernel_do(
@@ -509,6 +512,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void direct_combi
         return;
     }
 
+    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
         CombineUdmaImpl<bfloat16_t, false, true>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
@@ -518,7 +522,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void direct_combi
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
+    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_reduce_kernel_do(
@@ -544,6 +548,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         return;
     }
 
+    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
         CombineUdmaImpl<bfloat16_t, true, false, 1>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
@@ -553,7 +558,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
+    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_early_kernel_do(
@@ -580,6 +585,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         return;
     }
 
+    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
         CombineUdmaImpl<bfloat16_t, true, false, 2>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
@@ -589,7 +595,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
+    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_remaining_kernel_do(
@@ -616,6 +622,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         return;
     }
 
+    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
         ascend_deepep::udma::CombinePipelineImpl<bfloat16_t>(
             x, topk_weights, src_idx, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, tiling);
@@ -623,7 +630,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         ascend_deepep::udma::CombinePipelineImpl<half>(
             x, topk_weights, src_idx, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
+    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_pipeline_kernel_do(

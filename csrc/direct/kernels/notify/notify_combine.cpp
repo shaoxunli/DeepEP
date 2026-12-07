@@ -9,8 +9,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     const uint64_t start = slot ? AscendC::GetSystemCycle() : 0;
     aclshmemx_instance_ctx_set(instance_id);
     util_set_ffts_config(ffts_addr);
+    ascend_deepep::trace::Begin(slot, sequence, cores, start);
     aclshmemx_sync_vec_all();
-    ascend_deepep::trace::Finish(slot, sequence, cores, start);
+    ascend_deepep::trace::Finish(slot, sequence, cores);
 }
 
 extern "C" ASCEND_DEEPEP_EXPORT void cached_notify_combine_kernel_do(
