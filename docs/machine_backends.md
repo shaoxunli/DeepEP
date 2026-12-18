@@ -396,6 +396,45 @@ fresh、cached 和 combine 精度。随后只抑制 rank 0 的一次 dispatch �
 barrier 无法覆盖缺口、全组拒绝复用且另一个 Buffer 仍能通信。测试保留实际设备通信，
 不强停 kernel，不模拟设备硬件故障。测试构建仅用于注入，正式部署请重新构建普通版本。
 
+**EP4 真机中断验证**。仅在独占的四张可重启测试卡上运行。使用独立干净的构建目录，
+给 Host 和设备编译器同时传入测试宏。普通构建没有探针、等待窗口或额外的 ticket 字段。
+
+```bash
+CXXFLAGS="${CXXFLAGS:-} -DDEEPEP_TEST_STOP_DEVICE" python -m pip install -v --no-build-isolation --no-deps .
+timeout -k 15s 240s torchrun --standalone --nproc-per-node=4 --max-restarts=0 \
+    tests/clos/source/ep4_stop_device.py --phase idle --exclusive-devices
+```
+
+每个阶段单独启动一组进程。四个 rank 各调用一次真实的
+`torch_npu.npu.stop_device(local_rank)`，通过独立 Gloo 组确认全部停止后才执行
+`restart_device(local_rank, rebuild_all_resources=False)`。不注入 UCE 硬件故障。
+先运行 `idle`，让 dispatch 正常写完进入和离开标记，再在空闲时停止，作为对照。
+其余阶段要求只看到进入标记。
+
+| 阶段 | 中断位置 | 满足外部前提时的预期 |
+| --- | --- | --- |
+| `barrier`（仅 V2）、`cached_notify`、`combine_notify` | rank 0 暂停在同步前，其余 rank 进入同步窗口 | 拒绝复用 |
+| `notify_sync` | fresh 计数发布后、SHMEM 全卡同步前 | 拒绝复用 |
+| `notify_tail` | notify 已确认、唤醒 Host 之前 | 复用 |
+| `dispatch_quiet`、`cached_quiet`、`combine_quiet` | 已收到对端标志、本核尚未调用最终 quiet | 拒绝复用 |
+| `dispatch_split` | rank 0 在 dispatch 确认前，其余 rank 在确认后 | 全组拒绝复用 |
+| `dispatch_tail`、`combine_tail` | 通信确认后，当前通信 kernel 尚未返回 | 复用 |
+
+只有现场能保证旧访问（包括远端 DMA）已隔离、原上下文和通信资源保留时才加
+`--confirm-fenced-and-preserved`。该参数表示测试平台提供上述保证，不能仅凭停止、重启
+或本地同步成功就指定。省略时仅验证否决路径，不读取设备记录，不尝试复用，结果为
+`INCONCLUSIVE`。任一 rank 未命中窗口、证据不完整或控制面异常也不能算通过。
+预期拒绝时检查冻结状态，满足隔离和原上下文要求后使用 `abort_local()` 释放。
+复用时核对原工作区、通信流与旧 handle 失效，并以两组新输入验证 fresh、cached 和
+combine。逐例检查进程退出和卡状态，再启动下一组。
+
+探针仅由每个 rank 的 0 号 AIV 写本进程独立映射的 64 字节 Host 内存。
+进入和离开各占对齐的 32 字节，携带阶段、序号及其反码。复用 notify 已排空的
+UB、发送提交后不再读取的 WQE 暂存区或 barrier 原有的 32 字节暂存区。写入沿用
+`PublishTraceTick` 的 S→MTE3→S 配对，不增加 UB 峰值、全卡同步或核间同步，
+不改写恢复记录。探针在有界等待结束后写离开标记，避免把自然结束当作强制中断。
+该测试只覆盖列出的协议边界，不能证明任意指令处强停都能安全复用。
+
 **设备强制停止后的限制：** `abort_host_wait()` 只中断 CPU 轮询，与上层的设备停止、
 kernel 强制终止或设备 reset 不同。如果设备 kernel 在 SHMEM 同步过程中被停止，
 各 rank 的 barrier 轮次和信号槽可能只完成部分更新。旧实例上的下一次设备 barrier

@@ -576,9 +576,45 @@ void ShmemInstance::EnableFastRecovery(int64_t generation)
     }
 }
 
+#ifdef DEEPEP_TEST_STOP_DEVICE
+// One shot, per Buffer. Reading point 0 never synchronizes or calls the device.
+// Do not alias host counts: a cancelled notify may still be publishing them.
+std::vector<int64_t> ShmemInstance::TestStopProbe(int64_t point)
+{
+    constexpr size_t bytes = 8 * sizeof(int64_t);
+    TORCH_CHECK(recovery_, "test stop probe requires fast recovery");
+    if (point != 0) {
+        TORCH_CHECK(!stop_probe_host_ && !recovery_->Frozen() && point > 0 &&
+                    point <= static_cast<int64_t>(ascend_deepep::StopPoint::BarrierPeer), "invalid stop probe");
+        ASCEND_DEEPEP_CHECK_ACL(aclrtMallocHost(&stop_probe_host_, bytes));
+        std::memset(stop_probe_host_, 0, bytes);
+        ASCEND_DEEPEP_CHECK_ACL(aclrtHostRegister(stop_probe_host_, bytes, ACL_HOST_REGISTER_MAPPED,
+                                                  &stop_probe_device_));
+        TORCH_CHECK(stop_probe_device_ && !(reinterpret_cast<uintptr_t>(stop_probe_device_) % 32),
+                    "stop probe requires an aligned Host mapping");
+        recovery_->ArmStopProbe(stop_probe_device_, point);
+    }
+    TORCH_CHECK(stop_probe_device_, "arm stop probe before reading");
+    const auto* words = static_cast<const int64_t*>(stop_probe_host_);
+    std::vector<int64_t> snapshot(8);
+    for (size_t i = 0; i < snapshot.size(); ++i) snapshot[i] = __atomic_load_n(words + i, __ATOMIC_ACQUIRE);
+    return snapshot;
+}
+#endif
+
 void ShmemInstance::ReleaseRecovery()
 {
     if (!recovery_) return;
+#ifdef DEEPEP_TEST_STOP_DEVICE
+    if (stop_probe_device_) {
+        ASCEND_DEEPEP_CHECK_ACL(aclrtHostUnregister(stop_probe_host_));
+        stop_probe_device_ = nullptr;
+    }
+    if (stop_probe_host_) {
+        ASCEND_DEEPEP_CHECK_ACL(aclrtFreeHost(stop_probe_host_));
+        stop_probe_host_ = nullptr;
+    }
+#endif
     ASCEND_DEEPEP_CHECK_ACL(aclrtFree(recovery_->Address()));
     recovery_.reset();
 }

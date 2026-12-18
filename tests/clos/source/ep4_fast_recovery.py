@@ -18,6 +18,42 @@ from deep_ep.errors import NotifyWaitAborted
 import test_multi_buffer as checks
 
 
+def ep4_case(api, ep, rank):
+    cfg = SimpleNamespace(
+        api=api,
+        ep_size=4,
+        hidden=2816,
+        num_tokens=256,
+        num_topk=8,
+        experts_per_rank=32,
+        num_aiv=8,
+        num_channels=32 if api == "v2" else 8,
+        dtype="bf16",
+        seed=20261218,
+        expert_alignment=1,
+        expand=False,
+        inject_error=False,
+        allocate_on_comm_stream=False,
+    )
+    size = ElasticBuffer.get_buffer_size_hint(ep, cfg.num_tokens, cfg.hidden, cfg.num_topk, machine_type="global_clos")
+
+    def create(**options):
+        common = dict(machine_type="global_clos", explicitly_destroy=True, num_max_tokens_per_rank=cfg.num_tokens)
+        if api == "v1":
+            return Buffer(ep, num_nvl_bytes=size, **common, **options)
+        return ElasticBuffer(ep, size, hidden=cfg.hidden, num_topk=cfg.num_topk, **common, **options)
+
+    def check_pair(owner, delta):
+        out = checks.dispatch(owner, cfg, rank, delta)
+        checks.check_dispatch(out, cfg, rank, delta)
+        checks.combine(owner, out, cfg, rank, delta)
+        cached = checks.dispatch(owner, cfg, rank, delta, handle=out[3])
+        checks.check_dispatch(cached, cfg, rank, delta, cached=True)
+        return out
+
+    return cfg, create, check_pair
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true", help="use completed boundaries and a negative resource vote")
@@ -33,37 +69,7 @@ def main():
     dist.init_process_group("hccl")
     ep = dist.group.WORLD
     control = dist.new_group(list(range(4)), backend="gloo", timeout=timedelta(seconds=90))
-    cfg = SimpleNamespace(
-        api=args.api,
-        ep_size=4,
-        hidden=2816,
-        num_tokens=256,
-        num_topk=8,
-        experts_per_rank=32,
-        num_aiv=8,
-        num_channels=32 if args.api == "v2" else 8,
-        dtype="bf16",
-        seed=20261218,
-        expert_alignment=1,
-        expand=False,
-        inject_error=False,
-        allocate_on_comm_stream=False,
-    )
-    size = ElasticBuffer.get_buffer_size_hint(ep, cfg.num_tokens, cfg.hidden, cfg.num_topk, machine_type="global_clos")
-
-    def create(**options):
-        common = dict(machine_type="global_clos", explicitly_destroy=True, num_max_tokens_per_rank=cfg.num_tokens)
-        if args.api == "v1":
-            return Buffer(ep, num_nvl_bytes=size, **common, **options)
-        return ElasticBuffer(ep, size, hidden=cfg.hidden, num_topk=cfg.num_topk, **common, **options)
-
-    def check_pair(owner, delta):
-        out = checks.dispatch(owner, cfg, rank, delta)
-        checks.check_dispatch(out, cfg, rank, delta)
-        checks.combine(owner, out, cfg, rank, delta)
-        cached = checks.dispatch(owner, cfg, rank, delta, handle=out[3])
-        checks.check_dispatch(cached, cfg, rank, delta, cached=True)
-        return out[3]
+    cfg, create, check_pair = ep4_case(args.api, ep, rank)
 
     def inspect(owner, round_id):
         owner.freeze(round_id)
@@ -87,7 +93,7 @@ def main():
     assert not other.enable_fast_recovery
     native = buf._native
     address = native.get_workspace_ptr()
-    previous = check_pair(buf, 0.0)
+    previous = check_pair(buf, 0.0)[3]
     # V2 initialization includes its own barrier. Fresh, separate notify +
     # combine, and cached each account for two phases.
     expected = int(args.api == "v2") + 6
@@ -122,7 +128,7 @@ def main():
             pass
         else:
             raise AssertionError("handle from before rollback was accepted")
-        previous = check_pair(buf, 2.0 * round_id)
+        previous = check_pair(buf, 2.0 * round_id)[3]
         expected += 6
 
     # Suppress one acknowledgement on rank 0. A later real barrier must

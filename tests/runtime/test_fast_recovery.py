@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,71 @@ from types import SimpleNamespace
 import pytest
 
 
-def test_native_progress(tmp_path):
+def test_stop_windows_and_votes():
+    root = Path(__file__).resolve().parents[2]
+    script = runpy.run_path(str(root / "tests/clos/source/ep4_stop_device.py"))
+    agree = runpy.run_path(str(root / "deep_ep/backends/direct/_recovery.py"))["_agree"]
+    for phase in script["PHASES"]:
+        votes = []
+        for rank in range(4):
+            target = script["window_for"](phase, rank, 7)
+            tag, seq = target.point, target.sequence
+            stamp = [tag, seq, ~tag, ~seq]
+            marker = stamp + [0] * 4
+            assert target.matches(marker)
+            assert not target.matches(marker, drained=True)
+            assert target.matches(stamp * 2, drained=True)
+            assert not target.matches(stamp * 2)
+            for index in range(len(marker)):
+                torn = marker.copy()
+                torn[index] ^= 1
+                assert not target.matches(torn)
+            votes.append(
+                dict(
+                    rank=rank,
+                    size=4,
+                    generation=42,
+                    recovery_id=1,
+                    order_digest=123,
+                    submitted_seq=target.submitted,
+                    completed_seq=target.completed,
+                )
+            )
+        if phase == "dispatch_split":
+            assert [s["completed_seq"] for s in votes] == [8, 9, 9, 9]
+        assert bool(agree(votes, 4)) == (phase in script["REUSABLE"])
+
+
+@pytest.mark.parametrize("failure", ["none", "self", "peer", "unknown", "restart"])
+def test_stop_device_coordination(failure):
+    script = runpy.run_path(str(Path(__file__).resolve().parents[1] / "clos/source/ep4_stop_device.py"))
+    events = []
+
+    def gather(result):
+        events.append("gather")
+        peer_ok = failure != "peer"
+        return [result] * 3 + [dict(ok=peer_ok)]
+
+    def restart(device, *, rebuild_all_resources):
+        assert device == 3 and not rebuild_all_resources
+        if failure == "restart":
+            raise RuntimeError("lost context")
+
+    npu = SimpleNamespace(stop_device=lambda _: {"self": 1, "unknown": None}.get(failure, 0), restart_device=restart)
+    args = npu, 3, gather, lambda stage, **details: events.append(stage)
+    if failure == "none":
+        script["stop_and_restart"](*args)
+    else:
+        with pytest.raises(RuntimeError, match="device failed"):
+            script["stop_and_restart"](*args)
+    expected = ["stop_device", "gather"]
+    if failure in ("none", "restart"):
+        expected += ["restart_device", "gather"]
+    assert events == expected
+
+
+@pytest.mark.parametrize("probe", [False, True])
+def test_native_progress(tmp_path, probe):
     compiler = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
     if not compiler:
         pytest.skip("C++17 compiler required")
@@ -41,7 +106,15 @@ int main() {
         record.completed = ticket.sequence;
         record.completed_check = ~ticket.sequence;
     };
+#ifdef DEEPEP_TEST_STOP_DEVICE
+    progress.ArmStopProbe(&record, static_cast<uint64_t>(StopPoint::NotifyTail));
+#endif
     auto first = issue(RecoveryPhase::Notify);
+#ifdef DEEPEP_TEST_STOP_DEVICE
+    assert(first.probe_address == reinterpret_cast<uint64_t>(&record) && first.stop_point == 2);
+#else
+    static_assert(sizeof(RecoveryTicket) == 24);
+#endif
     auto stale = first;
     stale.generation++;
     assert(!CanPublishRecovery(stale, record));
@@ -56,7 +129,11 @@ int main() {
     rejects([&] { progress.Snapshot(torn); });
     rejects([&] { progress.Snapshot({}); });
     progress.Open();
-    publish(issue(RecoveryPhase::Notify));
+    auto second = issue(RecoveryPhase::Notify);
+#ifdef DEEPEP_TEST_STOP_DEVICE
+    assert(!second.probe_address && !second.stop_point);
+#endif
+    publish(second);
     issue(RecoveryPhase::Dispatch);  // interrupted before its commit
     assert(!CanPublishRecovery(issue(RecoveryPhase::Barrier), record));
     progress.Freeze();
@@ -81,6 +158,7 @@ int main() {
             "-Wextra",
             "-Werror",
             "-UNDEBUG",
+            *(["-DDEEPEP_TEST_STOP_DEVICE"] if probe else []),
             "-I" + str(include),
             str(source),
             "-o",
