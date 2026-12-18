@@ -558,6 +558,67 @@ void ShmemInstance::DestroyAfterBarrier()
     DestroyImpl(false);
 }
 
+void ShmemInstance::EnableFastRecovery(int64_t generation)
+{
+    TORCH_CHECK(initialized_ && !recovery_ && generation > 0 && !token_schedule_ &&
+                    (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0,
+                "fast recovery requires an initialized peer UDMA Buffer");
+    void* page = nullptr;
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMalloc(&page, sizeof(ascend_deepep::RecoveryRecord), ACL_MEM_MALLOC_HUGE_FIRST));
+    try {
+        auto recovery = std::make_unique<ascend_deepep::runtime::RecoveryProgress>(generation, page);
+        const auto initial = recovery->Initial();
+        ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(page, sizeof(initial), &initial, sizeof(initial), ACL_MEMCPY_HOST_TO_DEVICE));
+        recovery_ = std::move(recovery);
+    } catch (...) {
+        (void)aclrtFree(page);
+        throw;
+    }
+}
+
+void ShmemInstance::ReleaseRecovery()
+{
+    if (!recovery_) return;
+    ASCEND_DEEPEP_CHECK_ACL(aclrtFree(recovery_->Address()));
+    recovery_.reset();
+}
+
+std::vector<int64_t> ShmemInstance::ReadRecoveryState() const
+{
+    TORCH_CHECK(initialized_ && recovery_ && recovery_->Frozen(), "a frozen fast-recovery Buffer is required");
+    aclrtContext current = nullptr;
+    ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&current));
+    TORCH_CHECK(current && current == device_context_, "recovery requires the original device context");
+    ascend_deepep::RecoveryRecord record{};
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(&record, sizeof(record), recovery_->Address(), sizeof(record),
+                                      ACL_MEMCPY_DEVICE_TO_HOST));
+    auto result = recovery_->Snapshot(record);
+    result.push_back(notify_host_pending_);
+    return result;
+}
+
+void ShmemInstance::PrepareResume(int64_t generation, int64_t sequence)
+{
+    const auto state = ReadRecoveryState();
+    TORCH_CHECK(state[0] == generation && state[1] == sequence && state[2] == sequence,
+                "incomplete or stale DeepEP communication");
+    // Mapped counts can have been partially published. The caller must
+    // have joined all Host calls and fenced device writes before this point.
+    if (notify_host_counts_) {
+        std::memset(notify_host_counts_, 0, notify_count_capacity_ * sizeof(uint32_t));
+    }
+    notify_host_pending_ = false;
+    resume_prepared_ = true;
+}
+
+void ShmemInstance::CommitResume()
+{
+    TORCH_CHECK(recovery_ && recovery_->Frozen() && resume_prepared_, "recovery was not prepared");
+    resume_prepared_ = false;
+    notify_host_wait_->ResetAfterQuiescence();
+    recovery_->Open();
+}
+
 void ShmemInstance::ReleaseNotifyHostCounts()
 {
     if (!notify_host_counts_) return;
@@ -588,6 +649,7 @@ void ShmemInstance::AbortLocal()
         sdk_released_ = true;
     }
     ReleaseNotifyHostCounts();
+    ReleaseRecovery();
     ReleaseHugePageWorkspace();
     bootstrap_keys.erase(instance_id_);
     deepep_release_instance(instance_id_);
@@ -607,10 +669,11 @@ void ShmemInstance::DestroyImpl(bool synchronize)
         deepep_instance_barrier(instance_id_, ffts_addr_);
     }
 
-    if (notify_host_counts_ != nullptr) {
+    if (notify_host_counts_ != nullptr || recovery_) {
         // A failed polling call may leave a writer running. Never unmap its target.
         ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeDevice());
         ReleaseNotifyHostCounts();
+        ReleaseRecovery();
     }
 
     deepep::InstanceLock lock(deepep::instance_mutex());
@@ -630,7 +693,9 @@ void ShmemInstance::DestroyImpl(bool synchronize)
 
 void ShmemInstance::DestroyNoThrow() noexcept
 {
-    if (LocalAbortStarted()) return;
+    // A frozen domain may contain an interrupted collective. Its owner
+    // must explicitly isolate and abort it, never finalize it from GC.
+    if (LocalAbortStarted() || (recovery_ && recovery_->Frozen())) return;
     try {
         DestroyImpl(false);
     } catch (...) {
@@ -719,6 +784,14 @@ std::vector<int32_t> ShmemInstance::WaitNotifyHostCounts(std::size_t count, int6
     using Stage = ascend_deepep::runtime::NotifyHostWait::Stage;
     TORCH_CHECK(notify_host_pending_ && count <= notify_count_capacity_, "Notify host counts were not prepared");
     const auto* slots = static_cast<const uint32_t*>(notify_host_counts_);
+#ifdef DEEPEP_TEST_RECOVERY_INJECTION
+    // Cancel on the first real observation, even if slot 0 was already ready.
+    // Keep the pending flag set just as for an external stop callback.
+    if (recovery_ && std::getenv("DEEPEP_TEST_CANCEL_NOTIFY")) {
+        return notify_host_wait_->Wait(slots, count, notify_host_timeout_seconds_, rank_, instance_id_,
+                                       total_observed_ns, [this](Stage) { notify_host_wait_->Abort(); });
+    }
+#endif
     const auto observe = [probe](Stage stage) {
         switch (stage) {
             case Stage::Pending:

@@ -1,0 +1,244 @@
+"""CPU tests for progress tracking and the two control-plane votes."""
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from threading import Barrier, local
+from types import SimpleNamespace
+
+import pytest
+
+
+def test_native_progress(tmp_path):
+    compiler = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if not compiler:
+        pytest.skip("C++17 compiler required")
+    binary = tmp_path / ("progress.exe" if sys.platform == "win32" else "progress")
+    include = Path(__file__).resolve().parents[2] / "csrc/direct"
+    source = tmp_path / "progress.cpp"
+    source.write_text(r"""
+#include "runtime/recovery.h"
+#include "runtime/notify_host_wait.h"
+#include <cassert>
+using namespace ascend_deepep;
+using namespace ascend_deepep::runtime;
+
+template<class Fn>
+void rejects(Fn fn) {
+    try { fn(); assert(false); } catch (const std::runtime_error&) {}
+}
+
+int main() {
+    RecoveryRecord record{};
+    RecoveryProgress progress(42, &record);
+    record = progress.Initial();
+    auto issue = [&](RecoveryPhase phase) { return progress.Issue(phase, 8, 99); };
+    auto publish = [&](RecoveryTicket ticket) {
+        assert(CanPublishRecovery(ticket, record));
+        record.completed = ticket.sequence;
+        record.completed_check = ~ticket.sequence;
+    };
+    auto first = issue(RecoveryPhase::Notify);
+    auto stale = first;
+    stale.generation++;
+    assert(!CanPublishRecovery(stale, record));
+    publish(first);
+    assert(!CanPublishRecovery(first, record));
+    progress.Freeze();
+    auto state = progress.Snapshot(record);
+    assert(state[0] == 42 && state[1] == 1 && state[2] == 1);
+    rejects([&] { issue(RecoveryPhase::Dispatch); });
+    auto torn = record;
+    torn.completed_check++;
+    rejects([&] { progress.Snapshot(torn); });
+    rejects([&] { progress.Snapshot({}); });
+    progress.Open();
+    publish(issue(RecoveryPhase::Notify));
+    issue(RecoveryPhase::Dispatch);  // interrupted before its commit
+    assert(!CanPublishRecovery(issue(RecoveryPhase::Barrier), record));
+    progress.Freeze();
+    state = progress.Snapshot(record);
+    assert(state[1] == 4 && state[2] == 2);
+    progress.Open();
+    rejects([&] { progress.Issue(RecoveryPhase::Combine, 8, 100); });
+    NotifyHostWait wait;
+    uint32_t slot = 0;
+    rejects([&] { wait.Wait(&slot, 1, 1, 0, 0, nullptr, [&](auto) {wait.Abort();}); });
+    rejects([&] { wait.Check(); });
+    wait.ResetAfterQuiescence();
+    slot = 2;
+    assert(wait.Wait(&slot, 1, 1, 0, 0)[0] == 1);
+}
+""")
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-UNDEBUG",
+            "-I" + str(include),
+            str(source),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+        timeout=90,
+    )
+    subprocess.run([str(binary)], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+def test_buffer_recovery_is_opt_in(monkeypatch, api):
+    pytest.importorskip("torch")
+    from deep_ep.backends.direct import api as public, buffer, elastic
+    from deep_ep.errors import NotifyWaitAborted
+
+    backend = buffer if api == "Buffer" else elastic
+    ctor = getattr(public, api)
+    calls = []
+    monkeypatch.setattr(backend, "_resolve_group_or_comm", lambda group, comm: (0, 4, group))
+    monkeypatch.setattr(backend, "get_global_comm_stream", lambda: SimpleNamespace(synchronize=lambda: None))
+    monkeypatch.setattr(backend, "_prepare_shmem_bootstrap", lambda *a, **kw: ([1], "group"))
+    monkeypatch.setattr(buffer, "_bootstrap_all_gather", lambda *args: [args[-1]] * 4)
+    monkeypatch.setattr(buffer, "_is_capturing", lambda: False)
+    monkeypatch.setattr(elastic, "_validate_group_consensus", lambda *args: None)
+    monkeypatch.setattr(elastic.ElasticBuffer, "barrier", lambda *args, **kwargs: None)
+
+    def native(*args):
+        return SimpleNamespace(
+            _enable_fast_recovery=lambda generation: calls.append(generation),
+            num_device_aiv=lambda: 64,
+            destroy=lambda: None,
+            _freeze=lambda: calls.append("freeze"),
+            abort_local=lambda: None,
+        )
+
+    monkeypatch.setattr(backend, "get_native_class", lambda name: native)
+    options = dict(num_bytes=128 << 20, transport="udma", explicitly_destroy=True)
+    default = ctor(object(), **options)
+    assert not default.enable_fast_recovery and not calls
+    default.destroy()
+    enabled = ctor(object(), **options, enable_fast_recovery=True)
+    assert enabled.enable_fast_recovery and len(calls) == 1 and calls[0] > 0
+    enabled.freeze()
+    with pytest.raises(NotifyWaitAborted):
+        enabled.dispatch(None)
+    with pytest.raises(RuntimeError, match="frozen"):
+        enabled.reinitialize()
+    enabled.abort_local()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ready",
+        "gap",
+        "all_gap",
+        "order",
+        "offset",
+        "stale",
+        "round",
+        "duplicate",
+        "not_frozen",
+        "not_stopped",
+        "device_lost",
+        "read_error",
+        "prepare_error",
+        "lost_vote",
+    ],
+)
+def test_ep4_vote(monkeypatch, case):
+    dist = pytest.importorskip("torch.distributed")
+    from deep_ep.backends.direct import buffer
+    from deep_ep.backends.direct._lifecycle import BufferLifecycle
+
+    # Four independent in-process control participants. No SHMEM or HCCL calls.
+    rendezvous, worker = Barrier(4, timeout=10), local()
+    messages = [[None] * 4 for _ in range(2)]
+    control = object()
+
+    def gather(out, value, group):
+        assert group is control
+        index = worker.index
+        messages[index][worker.rank] = value
+        worker.index += 1
+        rendezvous.wait()
+        if case == "lost_vote" and index == 1:
+            raise TimeoutError("missing release vote")
+        out[:] = messages[index]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
+    monkeypatch.setattr(dist, "get_world_size", lambda _: 4)
+    monkeypatch.setattr(buffer, "_is_capturing", lambda: False)
+
+    def bootstrap(*args):
+        if not worker.bootstrapped:
+            worker.bootstrapped = True
+            return [123, None, None, None]
+        return [None] * 4
+
+    monkeypatch.setattr(buffer, "_bootstrap_all_gather", bootstrap)
+
+    def run(rank):
+        worker.rank, worker.index, worker.bootstrapped = rank, 0, False
+        submitted = 9 if rank == 0 and case == "offset" else 8
+
+        def read():
+            if rank == 0 and case == "read_error":
+                raise RuntimeError("lost record")
+            completed = submitted - int(case == "all_gap" or (rank == 0 and case == "gap"))
+            digest = 10 if rank == 0 and case == "order" else 9
+            return obj._recovery.generation, submitted, completed, digest, True
+
+        def prepare(generation, seq):
+            assert generation == 123 and seq == 8
+            if rank == 0 and case == "prepare_error":
+                raise RuntimeError("lost context")
+
+        obj = BufferLifecycle()
+        obj._destroyed = False
+        obj.group, obj.num_ranks, obj.rank = object(), 4, rank
+        commits = []
+        obj._native = SimpleNamespace(
+            _enable_fast_recovery=lambda _: None,
+            _freeze=lambda: None,
+            _recovery_state=read,
+            _prepare_resume=prepare,
+            _commit_resume=lambda: commits.append(rank),
+        )
+        assert not obj.enable_fast_recovery
+        with pytest.raises(RuntimeError):
+            obj.freeze()
+        obj._enable_recovery()
+        if rank == 0 and case == "stale":
+            obj._recovery.generation += 1
+        token = obj._handle_token
+        if rank == 0 and case == "duplicate":
+            obj.rank = 1
+        if rank != 0 or case != "not_frozen":
+            obj.freeze(2 if rank == 0 and case == "round" else 1)
+            obj.freeze()
+        kwargs = dict(
+            old_accesses_stopped=rank != 0 or case != "not_stopped",
+            resources_preserved=rank != 0 or case != "device_lost",
+        )
+        if case == "lost_vote":
+            with pytest.raises(TimeoutError):
+                obj.resume(control, **kwargs)
+        else:
+            assert obj.resume(control, **kwargs) == (case == "ready")
+        assert bool(commits) == (case == "ready")
+        assert obj._recovery.frozen == (case != "ready")
+        assert (obj._handle_token is token) == (case != "ready")
+        if case == "ready":
+            with pytest.raises(ValueError):
+                obj.freeze(1)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(run, range(4)))

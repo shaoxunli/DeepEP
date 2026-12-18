@@ -42,6 +42,11 @@ public:
     void Destroy();
     void AbortInitialization();
     void AbortHostWait();
+    void EnableFastRecovery(int64_t generation);
+    void Freeze();
+    std::vector<int64_t> RecoveryState() const;
+    void PrepareResume(int64_t generation, int64_t sequence);
+    void CommitResume();
     void AbortLocal();
     bool LocalAbortStarted() const;
     std::vector<std::string> MteMappingErrors() const;

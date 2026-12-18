@@ -160,7 +160,10 @@ class ElasticBuffer(BufferLifecycle):
         shmem_init_timeout_secs: int = 600,
         combine_notify: bool = False,
         fused_layout_notify: bool = False,
+        enable_fast_recovery: bool = False,
     ) -> None:
+        if type(enable_fast_recovery) is not bool:
+            raise TypeError("enable_fast_recovery must be a bool")
         _validate_shmem_init_timeout(shmem_init_timeout_secs)
         self._shmem_init_timeout_secs = shmem_init_timeout_secs
         if type(combine_notify) is not bool:
@@ -202,6 +205,8 @@ class ElasticBuffer(BufferLifecycle):
         udma_schedule = "peer" if udma_schedule is None else udma_schedule
         udma_dispatch_peer_order = "rank" if udma_dispatch_peer_order is None else udma_dispatch_peer_order
         udma_combine_peer_order = "rank" if udma_combine_peer_order is None else udma_combine_peer_order
+        if enable_fast_recovery and (transport != "udma" or udma_schedule != "peer"):
+            raise ValueError("fast recovery requires a Global Clos rank UDMA process group")
         if fused_layout_notify and transport != "udma":
             raise ValueError("fused_layout_notify requires UDMA transport")
         if udma_schedule not in ("peer", "token"):
@@ -339,6 +344,7 @@ class ElasticBuffer(BufferLifecycle):
                 shmem_init_timeout_secs=shmem_init_timeout_secs,
                 fused_layout_notify=fused_layout_notify,
                 trace_enabled=trace_enabled,
+                enable_fast_recovery=enable_fast_recovery,
                 **(
                     {"udma_auto_options": self._udma_auto_policy.signature()}
                     if self._udma_auto_policy is not None
@@ -365,6 +371,8 @@ class ElasticBuffer(BufferLifecycle):
                 fused_layout_notify,
                 shmem_init_timeout_secs,
             )
+            if enable_fast_recovery:
+                self._enable_recovery()
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
                 mapping_check(resolved_group)
@@ -520,6 +528,8 @@ class ElasticBuffer(BufferLifecycle):
 
         self._ensure_alive(allow_aborted=True)
         _validate_bool("use_comm_stream", use_comm_stream)
+        if not use_comm_stream and self.enable_fast_recovery:
+            raise ValueError("fast recovery requires barrier(use_comm_stream=True)")
         _validate_bool("with_cpu_sync", with_cpu_sync)
         _validate_bool("sequential", sequential)
         del sequential  # There is only one intra-node scale-up domain.
@@ -1438,8 +1448,10 @@ class ElasticBuffer(BufferLifecycle):
     def _ensure_alive(self, *, allow_aborted: bool = False) -> None:
         if self._destroyed or self._native is None:
             raise RuntimeError("ElasticBuffer has been destroyed")
+        if getattr(self, "_recovery", None) and self._recovery.frozen:
+            raise NotifyWaitAborted("Buffer is frozen for recovery")
         if not allow_aborted and getattr(self, "_host_wait_aborted", False):
-            raise NotifyWaitAborted("Notify wait was aborted; reinitialize the Buffer before reuse")
+            raise NotifyWaitAborted("Notify wait was aborted; coordinate Buffer recovery before reuse")
 
     def __del__(self) -> None:
         try:

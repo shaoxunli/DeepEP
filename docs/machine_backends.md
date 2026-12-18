@@ -337,6 +337,65 @@ Direct 后端（Global Clos 的 V1/V2）提供以下故障恢复接口。
   销毁失败不会开始新建；新建失败时旧对象保持已销毁。
   不支持成员替换、切换 EP group 或重置失效的设备运行时。
 
+#### 可选的原 Buffer 快速恢复
+
+Global Clos 的 `Buffer` 和 `ElasticBuffer` 增加关键字参数 `enable_fast_recovery=False`。
+EP 全组须使用相同配置。关闭时不分配恢复记录，不发起恢复表决，原有
+`abort_host_wait()`、`reinitialize()` 和 `abort_local()` 的使用方式不变。
+
+开启时仅适用于同一进程、同一设备、成员和顺序不变的 UDMA peer/rank eager 通信。
+同一 Buffer 须单线程按序提交，在一条通信流执行，使用由该 Buffer 返回的原始 handle。
+图捕获、重放、token 调度、分段发送、流水 combine、计算流 barrier 和直接调用 native
+接口均不在支持范围内。V1 的手动 Slot 须空闲。多个 Buffer 共用设备或流时，框架须为
+每个受影响实例分别确认资源有效性，按相同顺序执行恢复。
+
+```python
+# 初始化时预建健康的 CPU 控制组，成员、顺序须与 EP 组一致。
+control = dist.new_group(ranks=ep_global_ranks, backend="gloo")
+buf = deep_ep.ElasticBuffer(ep_group, num_bytes, machine_type="global_clos",
+                            enable_fast_recovery=True, explicitly_destroy=True)
+
+# 故障处理。框架先关闭旧任务提交，在各 rank 的停止回调中执行下行。
+buf.freeze(recovery_id=round_id)  # 组内相同、严格递增，自动取消 mapped notify 等待
+
+# 框架 join 旧 Host 调用，隔离所有旧访问并验证资源。全部 rank 都要投票。
+reused = buf.resume(control, old_accesses_stopped=fenced, resources_preserved=intact)
+if reused:
+    dist.barrier(group=control)  # 控制面成功后才允许放行
+    # 丢弃中断步骤的输出及旧 handle，从 fresh dispatch 重新开始。
+```
+
+- `freeze()` 关闭本地通信提交入口，不等待设备。可选的 `get_recovery_state()` 仅用于诊断，
+  须在冻结、join、隔离旧访问并确认原上下文及设备记录可读后调用。恢复表决已包含读取。
+- 只有在所有旧 kernel、回调、在途 MTE 和远端 DMA 均不可能再访问旧存储时，
+  才可传 `old_accesses_stopped=True`。只有在原设备上下文、通信流、内存和进度记录、
+  SHMEM 实例及 UDMA 队列和链路均确认完好时，才可传 `resources_preserved=True`。
+  发生实际设备重置、进程或卡替换、资源状态未知时应投否决票。HCCL 恢复成功不能代替这些条件。
+- Host 在提交 fresh/cached notify、dispatch 通信、独立 combine notify、combine 通信
+  和显式 barrier 前登记序号。0 号 AIV 复用已有同步点，检查本代及前序，再更新独立的
+  32 字节记录。fresh notify 的后续 prefix 读取及本地 handle、reduce 输出不在确认范围内。
+  序号证明通信协议进度，不保证本轮输出可用。
+- `resume()` 通过独立 CPU 组检查全员身份、Buffer 代号、恢复轮次、提交和连续完成序号、
+  阶段顺序摘要。全部准备成功后才清除取消标志并放行。恢复保留原链路、工作区和通信计数，
+  作废旧 handle，清理旧 Host counts。不要在 checkpoint 回滚时回滚通信计数。
+- 任一否决会使全组返回 `False` 并保持冻结。控制面异常或放行结果不明确时，框架必须
+  继续禁止提交。禁止用旧域 barrier、`destroy()` 或 `reinitialize()` 验证冻结实例；
+  旧访问已隔离且原上下文有效时可按下文执行 `abort_local()`，否则由框架协调重启。
+
+**EP4 验证**。在正常安装的环境中可用 `--smoke` 验证正常边界复用及单 rank 资源否决。
+完整注入仅在单独的测试构建启用。按项目要求准备 SDK 和依赖后，在干净构建目录执行
+
+```bash
+CXXFLAGS="${CXXFLAGS:-} -DDEEPEP_TEST_RECOVERY_INJECTION" python -m pip install -v --no-build-isolation --no-deps .
+torchrun --standalone --nproc-per-node=4 tests/clos/source/ep4_fast_recovery.py
+torchrun --standalone --nproc-per-node=4 tests/clos/source/ep4_fast_recovery.py --api v1
+```
+
+用例在真实 notify 首次读取映射计数时触发取消，连续两轮检查原地址复用、旧 handle 失效、
+fresh、cached 和 combine 精度。随后只抑制 rank 0 的一次 dispatch 完成记录，验证后续
+barrier 无法覆盖缺口、全组拒绝复用且另一个 Buffer 仍能通信。测试保留实际设备通信，
+不强停 kernel，不模拟设备硬件故障。测试构建仅用于注入，正式部署请重新构建普通版本。
+
 **设备强制停止后的限制：** `abort_host_wait()` 只中断 CPU 轮询，与上层的设备停止、
 kernel 强制终止或设备 reset 不同。如果设备 kernel 在 SHMEM 同步过程中被停止，
 各 rank 的 barrier 轮次和信号槽可能只完成部分更新。旧实例上的下一次设备 barrier

@@ -19,6 +19,7 @@
 #include "ops/combine.h"
 #include "ops/dispatch.h"
 #include "ops/permute.h"
+#include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "shmem.h"
 #include "tiling/platform/platform_ascendc.h"
 
@@ -197,6 +198,13 @@ void BufferRuntime::Barrier()
     if (!IsInitialized()) {
         throw std::runtime_error("Buffer runtime is not initialized");
     }
+    if (shmem_->Recovery()) {
+        // V1's public barrier is host blocking. Order its tracked kernel on
+        // the same stream as the other phases instead of a transient stream.
+        ElasticBarrier(1);
+        ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeStream(c10_npu::getCurrentNPUStream().stream()));
+        return;
+    }
     shmem_->Barrier();
 }
 
@@ -229,6 +237,38 @@ void BufferRuntime::AbortHostWait()
     notify_host_wait_->Abort();
 }
 
+void BufferRuntime::EnableFastRecovery(int64_t generation)
+{
+    TORCH_CHECK(!symmetric_workspace_active_, "enable fast recovery at construction only");
+    RequireShmem().EnableFastRecovery(generation);
+}
+
+void BufferRuntime::Freeze()
+{
+    auto* recovery = RequireShmem().Recovery();
+    TORCH_CHECK(recovery, "fast recovery is disabled");
+    recovery->Freeze();
+    AbortHostWait();
+}
+
+std::vector<int64_t> BufferRuntime::RecoveryState() const
+{
+    return RequireShmem().ReadRecoveryState();
+}
+
+void BufferRuntime::PrepareResume(int64_t generation, int64_t sequence)
+{
+    RequireShmem().PrepareResume(generation, sequence);
+    // The next fresh notify must retain its entry barrier even when the
+    // previous call threw before the normal workspace update.
+    symmetric_workspace_active_ = true;
+}
+
+void BufferRuntime::CommitResume()
+{
+    RequireShmem().CommitResume();
+}
+
 void BufferRuntime::AbortInitialization()
 {
     ReleaseResources(false);
@@ -259,6 +299,8 @@ void BufferRuntime::ReleaseResources(bool synchronize)
 {
     if (shmem_ == nullptr) return;
     TORCH_CHECK(!shmem_->LocalAbortStarted(), "cannot collectively release a locally aborted Buffer");
+    TORCH_CHECK(!shmem_->Recovery() || !shmem_->Recovery()->Frozen(),
+                "cannot collectively release a frozen Buffer");
     if (initialized_) {
         if (synchronize) shmem_->Barrier();
         kernel_trace_.reset();
@@ -598,7 +640,8 @@ void BufferRuntime::ElasticBarrier(int64_t num_aiv)
     // It is also valid for the shared-Jetty backend of ElasticBuffer.
     TORCH_CHECK(num_aiv > 0 && num_aiv <= num_device_aiv_, "elastic barrier num_aiv must be in (0, ", num_device_aiv_,
                 "]");
-    LaunchElasticBarrierKernel(num_aiv, RequireShmem().FftsAddr(), RequireShmem().InstanceId());
+    auto& shmem = RequireShmem();
+    LaunchElasticBarrierKernel(num_aiv, shmem.FftsAddr(), shmem.InstanceId(), shmem.Recovery());
 }
 
 void BufferRuntime::AllocateCommMeta()

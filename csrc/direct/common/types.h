@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "common/recovery.h"
 
 #ifndef EP_NUM_TOPK_IDX_BITS
 #define EP_NUM_TOPK_IDX_BITS 64
@@ -136,6 +137,7 @@ struct alignas(8) DispatchTilingData {
     uint64_t npu_timeout_cycles = kDefaultNpuTimeoutSeconds * kNpuSystemCyclesPerSecond;
     uint64_t kernel_trace_slot = 0;
     uint64_t kernel_trace_seq = 0;
+    RecoveryTicket recovery;
     // Diagnostic-only core-0 publication; separate from production trace slots.
     uint64_t notify_probe_slot = 0;
     uint64_t notify_probe_seq = 0;
@@ -196,6 +198,7 @@ struct alignas(8) CombineTilingData {
     uint32_t combine_direct_self = 0;
     uint64_t kernel_trace_slot = 0;
     uint64_t kernel_trace_seq = 0;
+    RecoveryTicket recovery;
 };
 
 struct alignas(8) PermuteTilingData {

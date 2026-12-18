@@ -13,6 +13,7 @@ def remember_init(method):
     def wrapped(self, *args, **kwargs):
         self._lifecycle_lock = RLock()
         self._host_wait_aborted = False
+        self._recovery = None
         method(self, *args, **kwargs)
         self._reinitialize_args = args
         self._reinitialize_kwargs = kwargs.copy()
@@ -48,10 +49,54 @@ def raise_if_notify_aborted(buffer, error):
 
 
 class BufferLifecycle:
+    @property
+    def enable_fast_recovery(self) -> bool:
+        return getattr(self, "_recovery", None) is not None
+
+    def _enable_recovery(self):
+        from ._recovery import Recovery
+
+        self._recovery = Recovery(self)
+        self._handle_token = object()
+
+    def _require_recovery(self):
+        if self._destroyed or self._native is None:
+            raise RuntimeError("Buffer is destroyed")
+        if not self.enable_fast_recovery:
+            raise RuntimeError("construct the Buffer with enable_fast_recovery=True")
+        return self._recovery
+
+    @exclusive
+    def freeze(self, recovery_id=None) -> None:
+        """Close communication submission and interrupt mapped notify polling.
+
+        First stop producers. Join host calls before inspecting the record.
+        An optional positive, monotonically increasing round ID must agree across ranks.
+        """
+        recovery = self._require_recovery()
+        recovery.freeze(self._native, recovery_id)
+        self._host_wait_aborted = True
+
+    @exclusive
+    def get_recovery_state(self) -> dict:
+        """Read local progress on the original device after quiescence. Does not authorize reuse."""
+        return self._require_recovery().snapshot(self)
+
+    @exclusive
+    def resume(self, control_group, *, old_accesses_stopped: bool, resources_preserved: bool) -> bool:
+        """Vote on a separate, same-membership Gloo group. All ranks must call.
+
+        The framework must join host calls and certify that old device accesses
+        (including remote DMA) are fenced and the original resources survived.
+        False or a control-plane exception leaves submissions closed. Keep the
+        training gate closed until all peers have successfully returned.
+        """
+        return self._require_recovery().resume(self, control_group, old_accesses_stopped, resources_preserved)
+
     def abort_host_wait(self) -> None:
         """Cancel mapped notify-count polling from another host thread.
 
-        This is local and sticky until replacement. It does not stop device
+        This is sticky until successful coordinated resume or replacement. It does not stop device
         kernels, abort transfers, or interrupt SDK calls such as a blocking
         count readback. It takes no operation/bootstrap lock.
         Returning from the host wait does not establish device completion or
@@ -120,6 +165,8 @@ class BufferLifecycle:
             raise RuntimeError("reinitialize Buffer outside NPU graph capture")
         if getattr(self, "_locally_aborted", False):
             raise RuntimeError("After local abort, construct a new Buffer on the recovered group")
+        if self.enable_fast_recovery and self._recovery.frozen:
+            raise RuntimeError("cannot collectively reinitialize a frozen Buffer")
         if getattr(self, "_replacement_created", False):
             raise RuntimeError("Buffer was already replaced; use the returned Buffer")
         with _BOOTSTRAP_LOCK:

@@ -1,0 +1,154 @@
+"""EP4 Global Clos recovery. See docs/machine_backends.md for the test build.
+
+Use --smoke for a normal wheel. Full injection never terminates a device kernel.
+"""
+
+import argparse
+from datetime import timedelta
+import json
+import os
+from types import SimpleNamespace
+
+import torch
+import torch.distributed as dist
+import torch_npu  # noqa: F401
+
+from deep_ep import Buffer, ElasticBuffer
+from deep_ep.errors import NotifyWaitAborted
+import test_multi_buffer as checks
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--smoke", action="store_true", help="use completed boundaries and a negative resource vote")
+    parser.add_argument("--api", choices=("v1", "v2"), default="v2")
+    args = parser.parse_args()
+    if int(os.environ["WORLD_SIZE"]) != 4 or int(os.environ["LOCAL_WORLD_SIZE"]) != 4:
+        parser.error("use torchrun --standalone --nproc-per-node=4")
+    os.environ["DEEPEP_CLOS_NOTIFY_HOST_POLL"] = "1"
+    os.environ.pop("DEEPEP_TEST_CANCEL_NOTIFY", None)
+    os.environ.pop("DEEPEP_TEST_DROP_DISPATCH_ACK", None)
+    rank = int(os.environ["RANK"])
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("hccl")
+    ep = dist.group.WORLD
+    control = dist.new_group(list(range(4)), backend="gloo", timeout=timedelta(seconds=90))
+    cfg = SimpleNamespace(
+        api=args.api,
+        ep_size=4,
+        hidden=2816,
+        num_tokens=256,
+        num_topk=8,
+        experts_per_rank=32,
+        num_aiv=8,
+        num_channels=32 if args.api == "v2" else 8,
+        dtype="bf16",
+        seed=20261218,
+        expert_alignment=1,
+        expand=False,
+        inject_error=False,
+        allocate_on_comm_stream=False,
+    )
+    size = ElasticBuffer.get_buffer_size_hint(ep, cfg.num_tokens, cfg.hidden, cfg.num_topk, machine_type="global_clos")
+
+    def create(**options):
+        common = dict(machine_type="global_clos", explicitly_destroy=True, num_max_tokens_per_rank=cfg.num_tokens)
+        if args.api == "v1":
+            return Buffer(ep, num_nvl_bytes=size, **common, **options)
+        return ElasticBuffer(ep, size, hidden=cfg.hidden, num_topk=cfg.num_topk, **common, **options)
+
+    def check_pair(owner, delta):
+        out = checks.dispatch(owner, cfg, rank, delta)
+        checks.check_dispatch(out, cfg, rank, delta)
+        checks.combine(owner, out, cfg, rank, delta)
+        cached = checks.dispatch(owner, cfg, rank, delta, handle=out[3])
+        checks.check_dispatch(cached, cfg, rank, delta, cached=True)
+        return out[3]
+
+    def inspect(owner, round_id):
+        owner.freeze(round_id)
+        # The test never kills the device. In a real incident the framework
+        # must separately prove quiescence, including remote accesses.
+        torch.npu.synchronize()
+        dist.barrier(group=control)
+        state = owner.get_recovery_state()
+        print(json.dumps(state, sort_keys=True), flush=True)
+        return state
+
+    def assert_closed(owner):
+        try:
+            owner.barrier()
+        except NotifyWaitAborted:
+            return
+        raise AssertionError("frozen Buffer admitted a barrier")
+
+    buf = create(enable_fast_recovery=True, combine_notify=True)
+    other = create()
+    assert not other.enable_fast_recovery
+    native = buf._native
+    address = native.get_workspace_ptr()
+    previous = check_pair(buf, 0.0)
+    # V2 initialization includes its own barrier. Fresh, separate notify +
+    # combine, and cached each account for two phases.
+    expected = int(args.api == "v2") + 6
+    generation = None
+    for round_id in (1, 2):
+        if not args.smoke:
+            # Cancel on the first mapped count observation, before dispatch.
+            # No payload launch may follow the exception.
+            os.environ["DEEPEP_TEST_CANCEL_NOTIFY"] = "1"
+            try:
+                checks.dispatch(buf, cfg, rank, -2.0)
+            except NotifyWaitAborted:
+                expected += 1
+            else:
+                raise AssertionError("no mapped wait injection; check the test build and host polling")
+            finally:
+                os.environ.pop("DEEPEP_TEST_CANCEL_NOTIFY")
+        state = inspect(buf, round_id)
+        assert state["submitted_seq"] == state["completed_seq"] == expected
+        assert state["notify_host_pending"] == (not args.smoke)
+        assert generation is None or state["generation"] == generation
+        generation = state["generation"]
+        assert_closed(buf)
+        check_pair(other, 16.0)
+        reused = buf.resume(control, old_accesses_stopped=True, resources_preserved=True)
+        assert reused
+        dist.barrier(group=control)
+        assert buf._native is native and native.get_workspace_ptr() == address
+        try:
+            checks.dispatch(buf, cfg, rank, handle=previous)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("handle from before rollback was accepted")
+        previous = check_pair(buf, 2.0 * round_id)
+        expected += 6
+
+    # Suppress one acknowledgement on rank 0. A later real barrier must
+    # not overwrite the hole. All device communication still completes.
+    if not args.smoke and rank == 0:
+        os.environ["DEEPEP_TEST_DROP_DISPATCH_ACK"] = "1"
+    try:
+        checks.dispatch(buf, cfg, rank, 8.0)
+    finally:
+        os.environ.pop("DEEPEP_TEST_DROP_DISPATCH_ACK", None)
+    buf.barrier()
+    state = inspect(buf, 3)
+    assert state["submitted_seq"] == expected + 3 and state["generation"] == generation
+    assert state["completed_seq"] == expected + (1 if rank == 0 and not args.smoke else 3)
+    reused = buf.resume(control, old_accesses_stopped=True, resources_preserved=not args.smoke or rank != 0)
+    assert not reused
+    assert_closed(buf)
+    dist.barrier(group=control)
+    buf.abort_local()
+    dist.barrier(group=control)
+    check_pair(other, 32.0)
+    other.destroy()
+    dist.destroy_process_group(control)
+    dist.destroy_process_group()
+    print(f"PASS EP4 rank={rank} api={args.api} injected={not args.smoke}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -36,12 +36,20 @@ class _V1Handle(tuple):
     def __new__(cls, tensors, owner, dispatch_plan=None):
         handle = super().__new__(cls, tensors)
         handle._buffer_owner = owner
+        handle._buffer_token = getattr(owner, "_handle_token", None)
         handle._dispatch_plan = dispatch_plan
         return handle
 
 
 def _is_blackwell() -> bool:
     return False
+
+
+def _validate_v1_owner(buffer, handle):
+    if isinstance(handle, _V1Handle) and handle._buffer_owner is not buffer:
+        raise ValueError("V1 handle belongs to a different Buffer")
+    if getattr(buffer, "_recovery", None) and getattr(handle, "_buffer_token", None) is not buffer._handle_token:
+        raise ValueError("fast recovery requires this Buffer's current V1 handle")
 
 
 class Buffer(BufferLifecycle):
@@ -118,7 +126,10 @@ class Buffer(BufferLifecycle):
         combine_notify: bool = False,
         shmem_ip_port: Optional[str] = None,
         num_max_tokens_per_rank: Optional[int] = None,
+        enable_fast_recovery: bool = False,
     ) -> None:
+        if type(enable_fast_recovery) is not bool:
+            raise TypeError("enable_fast_recovery must be a bool")
         _validate_shmem_init_timeout(shmem_init_timeout_secs)
         self._shmem_init_timeout_secs = shmem_init_timeout_secs
         if type(combine_notify) is not bool:
@@ -163,6 +174,8 @@ class Buffer(BufferLifecycle):
         udma_combine_peer_order = "rank" if udma_combine_peer_order is None else udma_combine_peer_order
         if udma_schedule not in ("peer", "token"):
             raise ValueError("udma_schedule must be 'peer' or 'token'")
+        if enable_fast_recovery and (comm is not None or resolved_transport != "udma" or udma_schedule != "peer"):
+            raise ValueError("fast recovery requires a Global Clos rank UDMA process group")
         if udma_schedule == "token" and resolved_transport != "udma":
             raise ValueError("udma_schedule='token' requires transport='udma'")
         _validate_constructor(
@@ -242,6 +255,7 @@ class Buffer(BufferLifecycle):
                 combine_notify=combine_notify,
                 shmem_init_timeout_secs=shmem_init_timeout_secs,
                 trace_enabled=trace_enabled,
+                enable_fast_recovery=enable_fast_recovery,
                 **(
                     {"udma_auto_options": self._udma_auto_policy.signature()}
                     if self._udma_auto_policy is not None
@@ -269,6 +283,8 @@ class Buffer(BufferLifecycle):
                 False,  # V1 does not fuse layout/notify.
                 shmem_init_timeout_secs,
             )
+            if enable_fast_recovery:
+                self._enable_recovery()
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
                 mapping_check(comm if comm is not None else resolved_group)
@@ -386,7 +402,11 @@ class Buffer(BufferLifecycle):
 
     def barrier(self) -> None:
         self._ensure_alive(allow_aborted=True)
-        self._native.barrier()
+        if self.enable_fast_recovery:
+            with _use_comm_stream(self._communication_stream):
+                self._native.barrier()
+        else:
+            self._native.barrier()
 
     def _release_local_references(self) -> None:
         self._slot._discard()
@@ -406,6 +426,8 @@ class Buffer(BufferLifecycle):
                 raise RuntimeError("Cannot collectively destroy a Buffer with incomplete local abort")
             if self._destroyed:
                 return
+            if self.enable_fast_recovery and self._recovery.frozen:
+                raise RuntimeError("cannot collectively destroy a frozen Buffer")
             if self._slot.state is not SlotState.FREE:
                 raise RuntimeError(
                     f"cannot destroy Buffer with active Slot: {self._slot.state.value}@{self._slot.generation}"
@@ -609,8 +631,7 @@ class Buffer(BufferLifecycle):
         trace_call = _NO_TRACE
 
         if handle is not None:
-            if isinstance(handle, _V1Handle) and handle._buffer_owner is not self:
-                raise ValueError("V1 handle belongs to a different Buffer")
+            _validate_v1_owner(self, handle)
             if topk_idx is not None or topk_weights is not None:
                 raise ValueError("cached dispatch requires topk_idx and topk_weights to be None")
             (
@@ -833,8 +854,7 @@ class Buffer(BufferLifecycle):
             if self._udma_auto_policy is not None
             else None
         )
-        if isinstance(handle, _V1Handle) and handle._buffer_owner is not self:
-            raise ValueError("V1 handle belongs to a different Buffer")
+        _validate_v1_owner(self, handle)
         (
             rank_prefix_matrix,
             _send_channel_prefix_matrix,
@@ -1100,8 +1120,10 @@ class Buffer(BufferLifecycle):
             raise RuntimeError("Buffer has been destroyed")
         if self._failed_event_tensors is not None:
             raise RuntimeError("Buffer has a failed completion event; call destroy() before replacing it")
+        if getattr(self, "_recovery", None) and self._recovery.frozen:
+            raise NotifyWaitAborted("Buffer is frozen for recovery")
         if not allow_aborted and getattr(self, "_host_wait_aborted", False):
-            raise NotifyWaitAborted("Notify wait was aborted; reinitialize the Buffer before reuse")
+            raise NotifyWaitAborted("Notify wait was aborted; coordinate Buffer recovery before reuse")
 
     def __del__(self) -> None:
         try:
@@ -1417,6 +1439,7 @@ def _prepare_shmem_bootstrap(
     fused_layout_notify=False,
     shmem_init_timeout_secs=600,
     trace_enabled=False,
+    enable_fast_recovery=False,
 ):
     native = load_native_module()
     options = (
@@ -1433,6 +1456,8 @@ def _prepare_shmem_bootstrap(
         fused_layout_notify,
         shmem_init_timeout_secs,
     )
+    if enable_fast_recovery:
+        options += ("fast-recovery-v1",)
     if udma_auto_options is not None:
         options += (udma_auto_options,)
     # This key is compared only within this process. Buffer retains group, so
