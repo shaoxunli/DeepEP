@@ -56,7 +56,7 @@ def ep4_case(api, ep, rank):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--smoke", action="store_true", help="use completed boundaries and a negative resource vote")
+    parser.add_argument("--smoke", action="store_true", help="use completed boundaries and a recovery round mismatch")
     parser.add_argument("--api", choices=("v1", "v2"), default="v2")
     args = parser.parse_args()
     if int(os.environ["WORLD_SIZE"]) != 4 or int(os.environ["LOCAL_WORLD_SIZE"]) != 4:
@@ -78,6 +78,7 @@ def main():
         torch.npu.synchronize()
         dist.barrier(group=control)
         state = owner.get_recovery_state()
+        assert state["recovery_id"] == round_id
         print(json.dumps(state, sort_keys=True), flush=True)
         return state
 
@@ -118,7 +119,7 @@ def main():
         generation = state["generation"]
         assert_closed(buf)
         check_pair(other, 16.0)
-        reused = buf.resume(control, old_accesses_stopped=True, resources_preserved=True)
+        reused = buf.resume(control)
         assert reused
         dist.barrier(group=control)
         assert buf._native is native and native.get_workspace_ptr() == address
@@ -131,8 +132,9 @@ def main():
         previous = check_pair(buf, 2.0 * round_id)[3]
         expected += 6
 
-    # Suppress one acknowledgement on rank 0. A later real barrier must
-    # not overwrite the hole. All device communication still completes.
+    # The injection build suppresses rank 0's acknowledgement. A later
+    # barrier must not fill the gap. Smoke instead gives rank 0 a different
+    # recovery round while all ranks have matching completed sequences.
     if not args.smoke and rank == 0:
         os.environ["DEEPEP_TEST_DROP_DISPATCH_ACK"] = "1"
     try:
@@ -140,10 +142,10 @@ def main():
     finally:
         os.environ.pop("DEEPEP_TEST_DROP_DISPATCH_ACK", None)
     buf.barrier()
-    state = inspect(buf, 3)
+    state = inspect(buf, 4 if args.smoke and rank == 0 else 3)
     assert state["submitted_seq"] == expected + 3 and state["generation"] == generation
     assert state["completed_seq"] == expected + (1 if rank == 0 and not args.smoke else 3)
-    reused = buf.resume(control, old_accesses_stopped=True, resources_preserved=not args.smoke or rank != 0)
+    reused = buf.resume(control)
     assert not reused
     assert_closed(buf)
     dist.barrier(group=control)

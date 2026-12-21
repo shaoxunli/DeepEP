@@ -80,7 +80,7 @@ class Recovery:
             notify_host_pending=bool(pending),
         )
 
-    def resume(self, buffer, group, stopped, preserved):
+    def resume(self, buffer, group):
         import torch.distributed as dist
 
         if not self.frozen:
@@ -89,7 +89,7 @@ class Recovery:
             self.freeze(buffer._native, None)
             self.refused = True
         # Fail closed even on an exception, including a failed second collective.
-        eligible = not self.refused and stopped is True and preserved is True
+        eligible = not self.refused
         self.refused = True
         if group is None or group is buffer.group or dist.get_backend(group) != "gloo":
             raise ValueError("resume requires an independent EP Gloo group")
@@ -103,7 +103,7 @@ class Recovery:
             return votes
 
         # Never strand peers by raising a local snapshot/prepare error before
-        # the matching vote. An untrusted device must not even be queried.
+        # the matching vote. A previously refused round stays frozen.
         state = None
         slot = getattr(buffer, "_slot", None)
         idle = slot is None or slot.state.value == "free"

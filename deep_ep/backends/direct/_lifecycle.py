@@ -83,15 +83,17 @@ class BufferLifecycle:
         return self._require_recovery().snapshot(self)
 
     @exclusive
-    def resume(self, control_group, *, old_accesses_stopped: bool, resources_preserved: bool) -> bool:
-        """Vote on a separate, same-membership Gloo group. All ranks must call.
+    def resume(self, control_group) -> bool:
+        """Vote on reusing a frozen Buffer over a separate, same-order EP Gloo group.
 
-        The framework must join host calls and certify that old device accesses
-        (including remote DMA) are fenced and the original resources survived.
-        False or a control-plane exception leaves submissions closed. Keep the
-        training gate closed until all peers have successfully returned.
+        All ranks must agree to enter before calling. Join old host calls and use
+        only a recovery mode that fences old accesses and preserves the original
+        device and transport resources. Resume checks communication progress.
+        It cannot fence remote DMA or verify link health. If the prerequisites
+        are uncertain, skip this call on every rank. Keep submissions closed
+        until all ranks have returned True.
         """
-        return self._require_recovery().resume(self, control_group, old_accesses_stopped, resources_preserved)
+        return self._require_recovery().resume(self, control_group)
 
     def abort_host_wait(self) -> None:
         """Cancel mapped notify-count polling from another host thread.

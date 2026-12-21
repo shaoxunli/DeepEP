@@ -6,8 +6,8 @@ isolation contract and external timeout. Never use the stopped EP for coordinati
 On four isolated, restartable test devices, run outside torchrun:
     python tests/clos/source/ep4_stop_device.py --exclusive-devices --experimental-resume --suite results
 
-This experiment supplies the two external preconditions as hypotheses to the
-real resume call. A successful run cannot certify DMA isolation or link health.
+Experimental mode assumes isolation and resource survival on disposable devices.
+Without an explicit test mode, every rank skips resume after the stop/restart probe.
 """
 
 import argparse
@@ -305,10 +305,7 @@ def run(args):
     # Neither Gloo nor a successful restart proves that old peer writes
     # stopped, or that the original memory, queues and links survived.
     if mode not in ("confirmed", "experimental"):
-        untrusted_reuse = buf.resume(control, old_accesses_stopped=False, resources_preserved=False)
-        if any(gather(untrusted_reuse)):
-            raise AssertionError("untrusted device admitted to recovery")
-        inconclusive("INCONCLUSIVE", reason="external guarantees unavailable", reused=False)
+        inconclusive("INCONCLUSIVE", reason="resume mode not selected", resume_attempted=False)
 
     # In the explicit lab mode the two external guarantees are hypotheses.
     # All four ranks must finish local synchronization and still hit the
@@ -344,7 +341,7 @@ def run(args):
     if None in signatures or len(set(signatures)) != 1:
         raise AssertionError(f"unexpected recovery state or resource identity: {signatures}")
     start = time.monotonic()
-    reused = buf.resume(control, old_accesses_stopped=True, resources_preserved=True)
+    reused = buf.resume(control)
     emit("resume", reused=reused, elapsed_ms=1000 * (time.monotonic() - start))
     if gather(reused) != [phase in REUSABLE] * 4:
         raise AssertionError("unexpected or inconsistent EP4 reuse decision")

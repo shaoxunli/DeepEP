@@ -1,6 +1,7 @@
 """CPU tests for progress tracking and the two control-plane votes."""
 
 from concurrent.futures import ThreadPoolExecutor
+import inspect
 import json
 import os
 from pathlib import Path
@@ -247,9 +248,12 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
     options = dict(num_bytes=128 << 20, transport="udma", explicitly_destroy=True)
     default = ctor(object(), **options)
     assert not default.enable_fast_recovery and not calls
+    with pytest.raises(RuntimeError, match="enable_fast_recovery"):
+        default.resume(object())
     default.destroy()
     enabled = ctor(object(), **options, enable_fast_recovery=True)
     assert enabled.enable_fast_recovery and len(calls) == 1 and calls[0] > 0
+    assert list(inspect.signature(enabled.resume).parameters) == ["control_group"]
     enabled.freeze()
     with pytest.raises(NotifyWaitAborted):
         enabled.dispatch(None)
@@ -270,8 +274,9 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
         "round",
         "duplicate",
         "not_frozen",
-        "not_stopped",
-        "device_lost",
+        "busy_slot",
+        "failed_event",
+        "other_process",
         "read_error",
         "prepare_error",
         "lost_vote",
@@ -313,8 +318,10 @@ def test_ep4_vote(monkeypatch, case):
     def run(rank):
         worker.rank, worker.index, worker.bootstrapped = rank, 0, False
         submitted = 9 if rank == 0 and case == "offset" else 8
+        reads = []
 
         def read():
+            reads.append(rank)
             if rank == 0 and case == "read_error":
                 raise RuntimeError("lost record")
             completed = submitted - int(case == "all_gap" or (rank == 0 and case == "gap"))
@@ -346,24 +353,34 @@ def test_ep4_vote(monkeypatch, case):
         token = obj._handle_token
         if rank == 0 and case == "duplicate":
             obj.rank = 1
+        if rank == 0 and case == "busy_slot":
+            obj._slot = SimpleNamespace(state=SimpleNamespace(value="busy"))
+        if rank == 0 and case == "failed_event":
+            obj._failed_event_tensors = (object(),)
+        if rank == 0 and case == "other_process":
+            obj._recovery.pid += 1
         if rank != 0 or case != "not_frozen":
             obj.freeze(2 if rank == 0 and case == "round" else 1)
             obj.freeze()
-        kwargs = dict(
-            old_accesses_stopped=rank != 0 or case != "not_stopped",
-            resources_preserved=rank != 0 or case != "device_lost",
-        )
         if case == "lost_vote":
             with pytest.raises(TimeoutError):
-                obj.resume(control, **kwargs)
+                obj.resume(control)
         else:
-            assert obj.resume(control, **kwargs) == (case == "ready")
+            assert obj.resume(control) == (case == "ready")
+        if rank == 0 and case in ("not_frozen", "busy_slot", "failed_event", "other_process"):
+            assert not reads
+        else:
+            assert reads == [rank]
         assert bool(commits) == (case == "ready")
         assert obj._recovery.frozen == (case != "ready")
         assert (obj._handle_token is token) == (case != "ready")
         if case == "ready":
             with pytest.raises(ValueError):
                 obj.freeze(1)
+        elif case == "gap":
+            # A retry on the same frozen round must not re-read device state.
+            assert not obj.resume(control)
+            assert reads == [rank] and not commits and obj._recovery.frozen
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(run, range(4)))

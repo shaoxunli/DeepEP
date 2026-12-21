@@ -358,8 +358,8 @@ buf = deep_ep.ElasticBuffer(ep_group, num_bytes, machine_type="global_clos",
 # 故障处理。框架先关闭旧任务提交，在各 rank 的停止回调中执行下行。
 buf.freeze(recovery_id=round_id)  # 组内相同、严格递增，自动取消 mapped notify 等待
 
-# 框架 join 旧 Host 调用，隔离所有旧访问并验证资源。全部 rank 都要投票。
-reused = buf.resume(control, old_accesses_stopped=fenced, resources_preserved=intact)
+# 旧 Host 调用退出，框架在独立控制面统一选定保留资源的恢复路径后，全组调用。
+reused = buf.resume(control)
 if reused:
     dist.barrier(group=control)  # 控制面成功后才允许放行
     # 丢弃中断步骤的输出及旧 handle，从 fresh dispatch 重新开始。
@@ -367,10 +367,11 @@ if reused:
 
 - `freeze()` 关闭本地通信提交入口，不等待设备。可选的 `get_recovery_state()` 仅用于诊断，
   须在冻结、join、隔离旧访问并确认原上下文及设备记录可读后调用。恢复表决已包含读取。
-- 只有在所有旧 kernel、回调、在途 MTE 和远端 DMA 均不可能再访问旧存储时，
-  才可传 `old_accesses_stopped=True`。只有在原设备上下文、通信流、内存和进度记录、
-  SHMEM 实例及 UDMA 队列和链路均确认完好时，才可传 `resources_preserved=True`。
-  发生实际设备重置、进程或卡替换、资源状态未知时应投否决票。HCCL 恢复成功不能代替这些条件。
+- `resume(control_group)` 只接收独立的 Gloo 控制组，调用时会读取原设备的进度记录。
+  框架须先停止旧任务提交、等待 Host 调用退出，并在控制面统一决定全组进入或跳过复用。
+  仅在平台的恢复流程能隔离旧访问（含 MTE 和远端 DMA）并保留原上下文、内存、通信流、
+  SHMEM 实例和 UDMA 队列及链路时进入。发生设备重置、成员替换、链路异常或前提不明确时，
+  全组跳过 `resume()` 和设备快照。禁止部分 rank 自行跳过投票。DeepEP 不执行设备隔离或链路探测。
 - Host 在提交 fresh/cached notify、dispatch 通信、独立 combine notify、combine 通信
   和显式 barrier 前登记序号。0 号 AIV 复用已有同步点，检查本代及前序，再更新独立的
   32 字节记录。fresh notify 的后续 prefix 读取及本地 handle、reduce 输出不在确认范围内。
@@ -382,7 +383,8 @@ if reused:
   继续禁止提交。禁止用旧域 barrier、`destroy()` 或 `reinitialize()` 验证冻结实例；
   旧访问已隔离且原上下文有效时可按下文执行 `abort_local()`，否则由框架协调重启。
 
-**EP4 验证**。在正常安装的环境中可用 `--smoke` 验证正常边界复用及单 rank 资源否决。
+**EP4 验证**　在普通构建上使用 `--smoke` 验证正常边界复用，以及仅 rank 0 的恢复轮次
+与其他成员不一致时全组拒绝复用。
 完整注入仅在单独的测试构建启用。按项目要求准备 SDK 和依赖后，在干净构建目录执行
 
 ```bash
@@ -402,7 +404,7 @@ barrier 无法覆盖缺口、全组拒绝复用且另一个 Buffer 仍能通信�
 ```bash
 CXXFLAGS="${CXXFLAGS:-} -DDEEPEP_TEST_STOP_DEVICE" python -m pip install -v --no-build-isolation --no-deps .
 timeout -k 15s 240s torchrun --standalone --nproc-per-node=4 --max-restarts=0 \
-    tests/clos/source/ep4_stop_device.py --phase idle --exclusive-devices
+    tests/clos/source/ep4_stop_device.py --phase idle --exclusive-devices --experimental-resume
 ```
 
 每个阶段单独启动一组进程。四个 rank 各调用一次真实的
@@ -420,13 +422,17 @@ timeout -k 15s 240s torchrun --standalone --nproc-per-node=4 --max-restarts=0 \
 | `dispatch_split` | rank 0 在 dispatch 确认前，其余 rank 在确认后 | 全组拒绝复用 |
 | `dispatch_tail`、`combine_tail` | 通信确认后，当前通信 kernel 尚未返回 | 复用 |
 
-只有现场能保证旧访问（包括远端 DMA）已隔离、原上下文和通信资源保留时才加
-`--confirm-fenced-and-preserved`。该参数表示测试平台提供上述保证，不能仅凭停止、重启
-或本地同步成功就指定。省略时仅验证否决路径，不读取设备记录，不尝试复用，结果为
-`INCONCLUSIVE`。任一 rank 未命中窗口、证据不完整或控制面异常也不能算通过。
-预期拒绝时检查冻结状态，满足隔离和原上下文要求后使用 `abort_local()` 释放。
-复用时核对原工作区、通信流与旧 handle 失效，并以两组新输入验证 fresh、cached 和
-combine。逐例检查进程退出和卡状态，再启动下一组。
+以下选项仅控制真机测试脚本是否进入恢复流程，生产接口统一为 `buf.resume(control)`。
+
+- 未选择恢复模式时仅验证停卡、重启和探针命中。全组跳过通信进度读取和复用投票，
+  记录 `INCONCLUSIVE`。该结果不计入拒绝复用通过项。
+- `--experimental-resume` 仅用于独占、可重启的测试设备。实验假定平台满足复用前提，
+  检查实际通信序号及全组决策。拒绝后检查冻结状态，随后退出测试进程，不清理未确认安全的旧实例。
+- 仅当平台已保证旧访问隔离和原资源保留时使用 `--confirm-fenced-and-preserved`。
+  该模式在确认拒绝复用后调用 `abort_local()`。停止、重启或本地同步成功均不足以单独证明这些条件。
+
+成功复用时核对原工作区、通信流与旧 handle 失效，并以两组新输入验证 fresh、cached 和
+combine。任一 rank 未命中窗口、证据不完整或控制面异常均不能算通过。逐例检查进程退出和卡状态。
 
 探针仅由每个 rank 的 0 号 AIV 写本进程独立映射的 64 字节 Host 内存。
 进入和离开各占对齐的 32 字节，携带阶段、序号及其反码。复用 notify 已排空的
