@@ -4,22 +4,26 @@ import logging
 import os
 import secrets
 
+# A fixed-size CPU vote avoids the extra size exchange in all_gather_object.
+# An all-negative vote cannot match a valid EP rank and group size.
+_VOTE_FIELDS = ("rank", "size", "generation", "recovery_id", "submitted_seq", "completed_seq", "order_digest")
+
 
 def _agree(states, size):
-    """Return the common boundary only for a complete set of ordered EP votes."""
+    """Accept only a complete set of ordered votes at the same boundary."""
     if len(states) != size or not size:
-        return None
+        return False
     boundary = None
     for rank, state in enumerate(states):
         if not state or state["rank"] != rank or state["size"] != size:
-            return None
+            return False
         if state["submitted_seq"] != state["completed_seq"]:
-            return None
+            return False
         current = (state["generation"], state["recovery_id"], state["submitted_seq"], state["order_digest"])
         if boundary is not None and current != boundary:
-            return None
+            return False
         boundary = current
-    return boundary
+    return True
 
 
 class Recovery:
@@ -81,48 +85,45 @@ class Recovery:
         )
 
     def resume(self, buffer, group):
+        import torch
         import torch.distributed as dist
 
-        if not self.frozen:
-            # A missing freeze is a negative vote, not a local exception that
-            # would strand other ranks in the first collective.
-            self.freeze(buffer._native, None)
-            self.refused = True
-        # Fail closed even on an exception, including a failed second collective.
-        eligible = not self.refused
+        # Only a successful commit permits another recovery round.
+        eligible = self.frozen and not self.refused
         self.refused = True
+        if not self.frozen:
+            # Missing freeze always vetoes reuse. Close the Python gate even
+            # if native freeze fails, then join the vote with the other ranks.
+            buffer._host_wait_aborted = True
+            try:
+                self.freeze(buffer._native, None)
+            except Exception:
+                self.frozen = True
+                logging.getLogger(__name__).exception("Failed to freeze EP rank %s", buffer.rank)
         if group is None or group is buffer.group or dist.get_backend(group) != "gloo":
             raise ValueError("resume requires an independent EP Gloo group")
         size = buffer.num_ranks
         if dist.get_world_size(group) != size:
             raise ValueError("recovery group size must match EP size")
 
-        def gather(value):
-            votes = [None] * size
-            dist.all_gather_object(votes, value, group=group)
-            return votes
-
-        # Never strand peers by raising a local snapshot/prepare error before
-        # the matching vote. A previously refused round stays frozen.
-        state = None
+        # Read and recheck the frozen record before voting. Even a failed
+        # participant must join the same collective with a negative vote.
+        vote = torch.full((len(_VOTE_FIELDS),), -1, dtype=torch.int64, device="cpu")
         slot = getattr(buffer, "_slot", None)
         idle = slot is None or slot.state.value == "free"
         if eligible and idle and getattr(buffer, "_failed_event_tensors", None) is None:
             try:
                 state = self.snapshot(buffer)
+                if state["submitted_seq"] == state["completed_seq"]:
+                    candidate = torch.tensor([state[k] for k in _VOTE_FIELDS], dtype=torch.int64, device="cpu")
+                    buffer._native._prepare_resume(self.generation, state["submitted_seq"])
+                    vote = candidate
             except Exception:
-                logging.getLogger(__name__).exception("Failed to read recovery state on EP rank %s", buffer.rank)
-        boundary = _agree(gather(state), size)
-        if boundary is None:
-            return False
+                logging.getLogger(__name__).exception("Failed to prepare recovery on EP rank %s", buffer.rank)
 
-        ready = None
-        try:
-            buffer._native._prepare_resume(self.generation, state["submitted_seq"])
-            ready = boundary
-        except Exception:
-            logging.getLogger(__name__).exception("Failed to prepare recovery on EP rank %s", buffer.rank)
-        if any(vote != boundary for vote in gather(ready)):
+        votes = torch.empty((size, len(_VOTE_FIELDS)), dtype=torch.int64, device="cpu")
+        dist.all_gather(list(votes.unbind()), vote, group=group)
+        if not _agree([dict(zip(_VOTE_FIELDS, row)) for row in votes.tolist()], size):
             return False
 
         buffer._native._commit_resume()

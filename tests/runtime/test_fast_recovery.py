@@ -1,4 +1,4 @@
-"""CPU tests for progress tracking and the two control-plane votes."""
+"""CPU tests for progress tracking and the single EP recovery vote."""
 
 from concurrent.futures import ThreadPoolExecutor
 import inspect
@@ -271,9 +271,12 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
         "order",
         "offset",
         "stale",
+        "generation",
         "round",
+        "oversized_round",
         "duplicate",
         "not_frozen",
+        "freeze_error",
         "busy_slot",
         "failed_event",
         "other_process",
@@ -283,26 +286,32 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
     ],
 )
 def test_ep4_vote(monkeypatch, case):
+    torch = pytest.importorskip("torch")
     dist = pytest.importorskip("torch.distributed")
     from deep_ep.backends.direct import buffer
     from deep_ep.backends.direct._lifecycle import BufferLifecycle
 
     # Four independent in-process control participants. No SHMEM or HCCL calls.
     rendezvous, worker = Barrier(4, timeout=10), local()
-    messages = [[None] * 4 for _ in range(2)]
+    messages = [None] * 4
     control = object()
 
     def gather(out, value, group):
-        assert group is control
-        index = worker.index
-        messages[index][worker.rank] = value
-        worker.index += 1
+        assert group is control and len(out) == 4
+        assert value.device.type == "cpu" and value.dtype == torch.int64 and value.shape == (7,)
+        worker.gathers += 1
+        assert worker.gathers == 1
+        assert (value[0].item() >= 0) == worker.prepared
+        messages[worker.rank] = value
         rendezvous.wait()
-        if case == "lost_vote" and index == 1:
-            raise TimeoutError("missing release vote")
-        out[:] = messages[index]
+        if case == "lost_vote":
+            raise TimeoutError("missing recovery vote")
+        for target, message in zip(out, messages):
+            target.copy_(message)
+        rendezvous.wait()
 
-    monkeypatch.setattr(dist, "all_gather_object", gather)
+    monkeypatch.setattr(dist, "all_gather", gather)
+    monkeypatch.setattr(dist, "all_gather_object", lambda *a, **kw: pytest.fail("unexpected object collective"))
     monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
     monkeypatch.setattr(dist, "get_world_size", lambda _: 4)
     monkeypatch.setattr(buffer, "_is_capturing", lambda: False)
@@ -316,30 +325,38 @@ def test_ep4_vote(monkeypatch, case):
     monkeypatch.setattr(buffer, "_bootstrap_all_gather", bootstrap)
 
     def run(rank):
-        worker.rank, worker.index, worker.bootstrapped = rank, 0, False
+        worker.rank, worker.gathers, worker.bootstrapped, worker.prepared = rank, 0, False, False
         submitted = 9 if rank == 0 and case == "offset" else 8
         reads = []
+        preparations = []
+
+        def freeze():
+            if rank == 0 and case == "freeze_error":
+                raise RuntimeError("native freeze failed")
 
         def read():
             reads.append(rank)
             if rank == 0 and case == "read_error":
                 raise RuntimeError("lost record")
             completed = submitted - int(case == "all_gap" or (rank == 0 and case == "gap"))
-            digest = 10 if rank == 0 and case == "order" else 9
-            return obj._recovery.generation, submitted, completed, digest, True
+            digest = 9 + (1 << 60) if rank == 0 and case == "order" else 9
+            generation = 124 if rank == 0 and case == "stale" else obj._recovery.generation
+            return generation, submitted, completed, digest, True
 
         def prepare(generation, seq):
-            assert generation == 123 and seq == 8
+            preparations.append((generation, seq))
             if rank == 0 and case == "prepare_error":
                 raise RuntimeError("lost context")
+            worker.prepared = True
 
         obj = BufferLifecycle()
         obj._destroyed = False
+        obj._host_wait_aborted = False
         obj.group, obj.num_ranks, obj.rank = object(), 4, rank
         commits = []
         obj._native = SimpleNamespace(
             _enable_fast_recovery=lambda _: None,
-            _freeze=lambda: None,
+            _freeze=freeze,
             _recovery_state=read,
             _prepare_resume=prepare,
             _commit_resume=lambda: commits.append(rank),
@@ -348,7 +365,7 @@ def test_ep4_vote(monkeypatch, case):
         with pytest.raises(RuntimeError):
             obj.freeze()
         obj._enable_recovery()
-        if rank == 0 and case == "stale":
+        if rank == 0 and case == "generation":
             obj._recovery.generation += 1
         token = obj._handle_token
         if rank == 0 and case == "duplicate":
@@ -359,28 +376,34 @@ def test_ep4_vote(monkeypatch, case):
             obj._failed_event_tensors = (object(),)
         if rank == 0 and case == "other_process":
             obj._recovery.pid += 1
-        if rank != 0 or case != "not_frozen":
-            obj.freeze(2 if rank == 0 and case == "round" else 1)
+        if rank != 0 or case not in ("not_frozen", "freeze_error"):
+            recovery_id = 2 if rank == 0 and case == "round" else 1
+            obj.freeze(1 << 63 if rank == 0 and case == "oversized_round" else recovery_id)
             obj.freeze()
         if case == "lost_vote":
             with pytest.raises(TimeoutError):
                 obj.resume(control)
         else:
             assert obj.resume(control) == (case == "ready")
-        if rank == 0 and case in ("not_frozen", "busy_slot", "failed_event", "other_process"):
+        assert worker.gathers == 1
+        if rank == 0 and case in ("not_frozen", "freeze_error", "busy_slot", "failed_event", "other_process"):
             assert not reads
         else:
             assert reads == [rank]
-        assert bool(commits) == (case == "ready")
+        no_prepare = case == "all_gap" or (rank == 0 and case in ("read_error", "stale", "gap", "oversized_round"))
+        assert preparations == ([] if not reads or no_prepare else [(obj._recovery.generation, submitted)])
+        assert commits == ([rank] if case == "ready" else [])
         assert obj._recovery.frozen == (case != "ready")
+        assert obj._host_wait_aborted == (case != "ready")
         assert (obj._handle_token is token) == (case != "ready")
         if case == "ready":
             with pytest.raises(ValueError):
                 obj.freeze(1)
         elif case == "gap":
             # A retry on the same frozen round must not re-read device state.
+            worker.gathers, worker.prepared = 0, False
             assert not obj.resume(control)
-            assert reads == [rank] and not commits and obj._recovery.frozen
+            assert worker.gathers == 1 and reads == [rank] and not commits and obj._recovery.frozen
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(run, range(4)))

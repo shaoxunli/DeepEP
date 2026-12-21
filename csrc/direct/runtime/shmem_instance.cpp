@@ -638,12 +638,6 @@ void ShmemInstance::PrepareResume(int64_t generation, int64_t sequence)
     const auto state = ReadRecoveryState();
     TORCH_CHECK(state[0] == generation && state[1] == sequence && state[2] == sequence,
                 "incomplete or stale DeepEP communication");
-    // Mapped counts can have been partially published. The caller must
-    // have joined all Host calls and fenced device writes before this point.
-    if (notify_host_counts_) {
-        std::memset(notify_host_counts_, 0, notify_count_capacity_ * sizeof(uint32_t));
-    }
-    notify_host_pending_ = false;
     resume_prepared_ = true;
 }
 
@@ -651,6 +645,13 @@ void ShmemInstance::CommitResume()
 {
     TORCH_CHECK(recovery_ && recovery_->Frozen() && resume_prepared_, "recovery was not prepared");
     resume_prepared_ = false;
+    // Keep the original Host state intact until every member approves reuse.
+    // Mapped counts can have been partially published. The caller must
+    // have joined all Host calls and fenced device writes before this point.
+    if (notify_host_counts_) {
+        std::memset(notify_host_counts_, 0, notify_count_capacity_ * sizeof(uint32_t));
+    }
+    notify_host_pending_ = false;
     notify_host_wait_->ResetAfterQuiescence();
     recovery_->Open();
 }

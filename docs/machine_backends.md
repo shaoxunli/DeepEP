@@ -356,13 +356,11 @@ buf = deep_ep.ElasticBuffer(ep_group, num_bytes, machine_type="global_clos",
                             enable_fast_recovery=True, explicitly_destroy=True)
 
 # 故障处理。框架先关闭旧任务提交，在各 rank 的停止回调中执行下行。
-buf.freeze(recovery_id=round_id)  # 组内相同、严格递增，自动取消 mapped notify 等待
+buf.freeze(recovery_id=round_id)  # 组内相同、严格递增的正 int64，自动取消 mapped notify 等待
 
 # 旧 Host 调用退出，框架在独立控制面统一选定保留资源的恢复路径后，全组调用。
 reused = buf.resume(control)
-if reused:
-    dist.barrier(group=control)  # 控制面成功后才允许放行
-    # 丢弃中断步骤的输出及旧 handle，从 fresh dispatch 重新开始。
+# 将结果交给框架的恢复控制器。全组成功返回后，丢弃旧输出和 handle，从 fresh dispatch 重新开始。
 ```
 
 - `freeze()` 关闭本地通信提交入口，不等待设备。可选的 `get_recovery_state()` 仅用于诊断，
@@ -376,9 +374,12 @@ if reused:
   和显式 barrier 前登记序号。0 号 AIV 复用已有同步点，检查本代及前序，再更新独立的
   32 字节记录。fresh notify 的后续 prefix 读取及本地 handle、reduce 输出不在确认范围内。
   序号证明通信协议进度，不保证本轮输出可用。
-- `resume()` 通过独立 CPU 组检查全员身份、Buffer 代号、恢复轮次、提交和连续完成序号、
-  阶段顺序摘要。全部准备成功后才清除取消标志并放行。恢复保留原链路、工作区和通信计数，
-  作废旧 handle，清理旧 Host counts。不要在 checkpoint 回滚时回滚通信计数。
+- `resume()` 先检查本地冻结状态、Slot 和失败事件，读取设备记录。提交序号与连续完成序号
+  相等时，Host 扩展复核原上下文、记录代号和序号。任一项失败时，该 rank 仍参与表决并否决复用。
+- 全组使用同一版本，通过一次 Gloo `all_gather` 交换固定长度的 CPU 张量。每个 rank 发送
+  7 个 `int64`，依次为 rank、组大小、Buffer 代号、恢复轮次、提交序号、连续完成序号和阶段顺序摘要。
+  只有成员顺序正确、全员准备成功且通信进度一致时，才清理旧 Host counts、清除取消标志、
+  使旧 handle 失效并解除冻结。原链路、工作区和通信计数保留。不要随 checkpoint 回滚通信计数。
 - 任一否决会使全组返回 `False` 并保持冻结。控制面异常或放行结果不明确时，框架必须
   继续禁止提交。禁止用旧域 barrier、`destroy()` 或 `reinitialize()` 验证冻结实例；
   旧访问已隔离且原上下文有效时可按下文执行 `abort_local()`，否则由框架协调重启。

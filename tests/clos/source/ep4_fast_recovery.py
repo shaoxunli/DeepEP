@@ -121,6 +121,8 @@ def main():
         check_pair(other, 16.0)
         reused = buf.resume(control)
         assert reused
+        # Test harness only. Wait for all workers to finish their local commit
+        # before exercising communication on the recovered Buffer.
         dist.barrier(group=control)
         assert buf._native is native and native.get_workspace_ptr() == address
         try:
@@ -148,6 +150,8 @@ def main():
     reused = buf.resume(control)
     assert not reused
     assert_closed(buf)
+    # A veto preserves the frozen record, including on peers that prepared successfully.
+    assert buf.get_recovery_state() == state
     dist.barrier(group=control)
     buf.abort_local()
     dist.barrier(group=control)

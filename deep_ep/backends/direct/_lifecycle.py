@@ -71,7 +71,7 @@ class BufferLifecycle:
         """Close communication submission and interrupt mapped notify polling.
 
         First stop producers. Join host calls before inspecting the record.
-        An optional positive, monotonically increasing round ID must agree across ranks.
+        An optional positive, increasing int64 round ID must agree across ranks.
         """
         recovery = self._require_recovery()
         recovery.freeze(self._native, recovery_id)
@@ -84,7 +84,7 @@ class BufferLifecycle:
 
     @exclusive
     def resume(self, control_group) -> bool:
-        """Vote on reusing a frozen Buffer over a separate, same-order EP Gloo group.
+        """Vote once on reusing a frozen Buffer over a separate, same-order EP Gloo group.
 
         All ranks must agree to enter before calling. Join old host calls and use
         only a recovery mode that fences old accesses and preserves the original

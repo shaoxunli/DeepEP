@@ -259,14 +259,14 @@ std::vector<int64_t> BufferRuntime::RecoveryState() const
 void BufferRuntime::PrepareResume(int64_t generation, int64_t sequence)
 {
     RequireShmem().PrepareResume(generation, sequence);
-    // The next fresh notify must retain its entry barrier even when the
-    // previous call threw before the normal workspace update.
-    symmetric_workspace_active_ = true;
 }
 
 void BufferRuntime::CommitResume()
 {
     RequireShmem().CommitResume();
+    // The next fresh notify must retain its entry barrier even when the
+    // previous call threw before the normal workspace update.
+    symmetric_workspace_active_ = true;
 }
 
 void BufferRuntime::AbortInitialization()
