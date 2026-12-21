@@ -265,6 +265,7 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
     assert not hasattr(enabled, "freeze")
     assert not inspect.signature(enabled.abort_host_wait).parameters
     assert list(inspect.signature(enabled.resume).parameters) == ["control_group"]
+    assert inspect.signature(enabled.resume).parameters["control_group"].default is None
 
     def poll():
         enabled._ensure_alive()
@@ -287,9 +288,43 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
 
 
 @pytest.mark.parametrize(
+    "backend,config,valid",
+    [
+        ("mpi", "cpu:mpi,cuda:mpi", True),
+        ("undefined", "cpu:gloo,npu:hccl", True),
+        ("hccl", "npu:hccl", False),
+        ("nccl", "cuda:nccl", False),
+        ("undefined", "cpu:hccl,npu:hccl", False),
+    ],
+)
+def test_explicit_cpu_control_group(monkeypatch, backend, config, valid):
+    dist = pytest.importorskip("torch.distributed")
+    from deep_ep.backends.direct._recovery import _resolve_control_group
+
+    ep, control = object(), object()
+    buf = SimpleNamespace(group=ep, num_ranks=4)
+
+    def selected_backend(group):
+        assert group is control  # Do not query a potentially unavailable EP group.
+        return backend
+
+    monkeypatch.setattr(dist, "get_backend", selected_backend)
+    monkeypatch.setattr(dist, "get_backend_config", lambda _: config)
+    monkeypatch.setattr(dist, "get_world_size", lambda _: 4)
+    if valid:
+        assert _resolve_control_group(buf, control) is control
+    else:
+        with pytest.raises(ValueError, match="CPU"):
+            _resolve_control_group(buf, control)
+
+
+@pytest.mark.parametrize(
     "case",
     [
         "ready",
+        "default_gloo",
+        "explicit_ep",
+        "hccl_ep",
         "gap",
         "all_gap",
         "order",
@@ -319,10 +354,12 @@ def test_ep4_vote(monkeypatch, case):
     # Four independent in-process control participants. No SHMEM or HCCL calls.
     rendezvous, worker = Barrier(4, timeout=10), local()
     messages = [None] * 4
-    control = object()
+    ep, control, wrong_size = object(), object(), object()
+    expected_group = ep if case in ("default_gloo", "explicit_ep") else control
+    success = case in ("ready", "default_gloo", "explicit_ep", "hccl_ep")
 
     def gather(out, value, group):
-        assert group is control and len(out) == 4
+        assert group is expected_group and len(out) == 4
         assert value.device.type == "cpu" and value.dtype == torch.int64 and value.shape == (7,)
         worker.gathers += 1
         assert worker.gathers == 1
@@ -337,8 +374,9 @@ def test_ep4_vote(monkeypatch, case):
 
     monkeypatch.setattr(dist, "all_gather", gather)
     monkeypatch.setattr(dist, "all_gather_object", lambda *a, **kw: pytest.fail("unexpected object collective"))
-    monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
-    monkeypatch.setattr(dist, "get_world_size", lambda _: 4)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "hccl" if case == "hccl_ep" and group is ep else "gloo")
+    monkeypatch.setattr(dist, "get_backend_config", lambda _: "npu:hccl")
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 2 if group is wrong_size else 4)
     monkeypatch.setattr(buffer, "_is_capturing", lambda: False)
 
     def bootstrap(*args):
@@ -378,7 +416,7 @@ def test_ep4_vote(monkeypatch, case):
         obj = BufferLifecycle()
         obj._destroyed = False
         obj._host_wait_aborted = False
-        obj.group, obj.num_ranks, obj.rank = object(), 4, rank
+        obj.group, obj.num_ranks, obj.rank = ep, 4, rank
         commits = []
         obj._native = SimpleNamespace(
             _enable_fast_recovery=lambda _: None,
@@ -414,11 +452,23 @@ def test_ep4_vote(monkeypatch, case):
             obj.abort_host_wait()
             if rank == 0:
                 obj.abort_host_wait()
+        if case == "hccl_ep":
+            with pytest.raises(ValueError, match="explicit CPU control_group"):
+                obj.resume()
+            with pytest.raises(ValueError, match="CPU"):
+                obj.resume(ep)
+            with pytest.raises(ValueError, match="size"):
+                obj.resume(wrong_size)
+            assert obj._recovery.frozen and obj._host_wait_aborted and not obj._recovery.refused
+            assert not reads and not preparations and not worker.gathers
         if case == "lost_vote":
             with pytest.raises(TimeoutError):
                 obj.resume(control)
+            assert obj._recovery.refused
+        elif case == "default_gloo":
+            assert obj.resume()
         else:
-            assert obj.resume(control) == (case == "ready")
+            assert obj.resume(control_group=expected_group) == success
         assert worker.gathers == 1
         freeze_failed = rank == 0 and case in ("freeze_error", "missed_and_freeze_error")
         assert cancellations == ([rank] if freeze_failed else [])
@@ -428,11 +478,11 @@ def test_ep4_vote(monkeypatch, case):
             assert reads == [rank]
         no_prepare = case == "all_gap" or (rank == 0 and case in ("read_error", "stale", "gap", "oversized_round"))
         assert preparations == ([] if not reads or no_prepare else [(obj._recovery.generation, submitted)])
-        assert commits == ([rank] if case == "ready" else [])
-        assert obj._recovery.frozen == (case != "ready")
-        assert obj._host_wait_aborted == (case != "ready")
-        assert (obj._handle_token is token) == (case != "ready")
-        if case == "ready":
+        assert commits == ([rank] if success else [])
+        assert obj._recovery.frozen == (not success)
+        assert obj._host_wait_aborted == (not success)
+        assert (obj._handle_token is token) == (not success)
+        if success:
             assert obj._recovery.round == 1
             obj.abort_host_wait()
             obj.abort_host_wait()

@@ -124,7 +124,8 @@ def main():
         generation = state["generation"]
         assert_closed(buf)
         check_pair(other, 16.0)
-        reused = buf.resume(control)
+        # HCCL EP groups require an explicit CPU group for recovery.
+        reused = buf.resume(control_group=control)
         assert reused
         # Test harness only. Wait for all workers to finish their local commit
         # before exercising communication on the recovered Buffer.

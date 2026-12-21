@@ -319,7 +319,7 @@ Global Clos 的 V1 `Buffer` 和 V2 `ElasticBuffer` 提供三个故障恢复接�
 | 接口 | 调用时机 | 结果 |
 |---|---|---|
 | `abort_host_wait()` | 停止新提交后，在各存活 rank 的停止线程调用 | 取消本地 notify 计数轮询。开启快速恢复时还会冻结提交并自动记录恢复轮次 |
-| `resume(control_group)` | 启用跟踪、原资源保留并已隔离旧访问时，由原 EP 全组调用 | 全组返回 `True` 后可复用原 Buffer。返回 `False` 时保持冻结 |
+| `resume(control_group=None)` | 启用跟踪、原资源保留并已隔离旧访问时，由原 EP 全组调用。Gloo 默认复用原组，HCCL 须显式传入 CPU 控制组 | 全组返回 `True` 后可复用原 Buffer。返回 `False` 时保持冻结 |
 | `abort_local()` | 放弃复用或成员替换，确认安全清理后由旧实例持有者分别调用 | 单边释放本地实例。框架确认清理完成后，恢复组共同构造新 Buffer |
 
 `abort_host_wait()` 不获取通信操作锁，不执行设备同步。正在轮询映射内存的 notify
@@ -356,24 +356,32 @@ EP 全组须使用相同配置。关闭时不分配恢复记录，不发起恢�
 每个受影响实例分别确认资源有效性，按相同顺序执行恢复。
 
 ```python
-# 初始化时预建健康的 CPU 控制组，成员、顺序须与 EP 组一致。
-control = dist.new_group(ranks=ep_global_ranks, backend="gloo")
+# 初始化阶段。ep_group 是创建 Buffer 的 EP 进程组。
+# 使用 HCCL 时，ep_cpu_group 由框架预建，成员及顺序与 ep_group 一致。
 buf = deep_ep.ElasticBuffer(ep_group, num_bytes, machine_type="global_clos",
                             enable_fast_recovery=True, explicitly_destroy=True)
 
 # 框架先关闭旧任务提交。各 rank 均执行停止回调，包括当前没有轮询的 rank。
 buf.abort_host_wait()
 
-# 旧 Host 调用退出，框架在独立控制面统一选定保留资源的恢复路径后，全组调用。
-reused = buf.resume(control)
+# 旧 Host 调用退出，框架确认满足复用前提后，全组选择同一条路径。
+if reuse_ep_gloo:  # 原组为 Gloo，健康且没有未完成或并发的集合通信
+    reused = buf.resume()
+else:  # HCCL 或框架选择了单独的 CPU 控制组
+    reused = buf.resume(control_group=ep_cpu_group)
 # 将结果交给框架的恢复控制器。全组成功返回后，丢弃旧输出和 handle，从 fresh dispatch 重新开始。
 ```
 
 - 首次调用 `abort_host_wait()` 时，DeepEP 冻结本地通信提交并自动递增恢复轮次。
   同一轮重复调用不再递增。成功复用后，下一次停止才会开启新一轮。业务无需传入轮次或预读记录。
   即使没有 Host 轮询，也须在每个 rank 执行停止回调。遗漏任何成员会导致全组拒绝复用。
-- `resume(control_group)` 只接收独立的 Gloo 控制组，调用时会读取原设备的进度记录。
-  框架须先停止旧任务提交、等待 Host 调用退出，并在控制面统一决定全组进入或跳过复用。
+- `resume()` 和 `resume(None)` 默认使用创建 Buffer 时传入的 Gloo 组。只有在框架确认该组健康、
+  无未完成或并发的集合通信时才可复用。禁止在组状态未知时试探调用。显式传入的组始终优先。
+- 初始化使用 HCCL 等非 Gloo 后端时，必须显式传入支持 CPU `int64` 张量 `all_gather` 的进程组，
+  例如预建的 Gloo 组。成员和顺序须与 EP 组一致。DeepEP 不自动建组，也不在表决失败后切换组。
+  非 Gloo 初始化漏传参数、控制组不支持 CPU 或组大小不符时，在读取设备记录和表决前抛出
+  `ValueError`。仅在确认全员均未进入表决时，才可统一纠正参数后再调用。
+- 框架须先停止旧任务提交、等待 Host 调用退出，并在控制面统一决定全组进入或跳过复用。
   仅在平台的恢复流程能隔离旧访问（含 MTE 和远端 DMA）并保留原上下文、内存、通信流、
   SHMEM 实例和 UDMA 队列及链路时进入。发生设备重置、成员替换、链路异常或前提不明确时，
   全组跳过 `resume()` 和设备快照。禁止部分 rank 自行跳过投票。DeepEP 不执行设备隔离或链路探测。
@@ -383,7 +391,7 @@ reused = buf.resume(control)
   序号证明通信协议进度，不保证本轮输出可用。
 - `resume()` 先检查本地冻结状态、Slot 和失败事件，读取设备记录。提交序号与连续完成序号
   相等时，Host 扩展复核原上下文、记录代号和序号。任一项失败时，该 rank 仍参与表决并否决复用。
-- 全组使用同一版本，通过一次 Gloo `all_gather` 交换固定长度的 CPU 张量。每个 rank 发送
+- 全组使用同一版本，通过一次 `all_gather` 交换固定长度的 CPU 张量。每个 rank 发送
   7 个 `int64`，依次为 rank、组大小、Buffer 代号、恢复轮次、提交序号、连续完成序号和阶段顺序摘要。
   只有成员顺序正确、全员准备成功且通信进度一致时，才清理旧 Host counts、清除取消标志、
   使旧 handle 失效并解除冻结。原链路、工作区和通信计数保留。不要随 checkpoint 回滚通信计数。
@@ -391,7 +399,7 @@ reused = buf.resume(control)
   继续禁止提交。禁止用旧域 barrier、`destroy()` 或 `reinitialize()` 验证冻结实例；
   旧访问已隔离且原上下文有效时可按下文执行 `abort_local()`，否则由框架协调重启。
 
-**EP4 验证**　在普通构建上使用 `--smoke` 验证连续两轮复用。仅 rank 0 重复调用
+**EP4 验证**　该用例以 HCCL 组初始化，显式传入 Gloo 控制组。在普通构建上使用 `--smoke` 验证连续两轮复用。仅 rank 0 重复调用
 `abort_host_wait()` 时轮次仍然一致。第三轮 rank 0 跳过停止回调，预期全组拒绝复用。
 完整注入仅在单独的测试构建启用。按项目要求准备 SDK 和依赖后，在干净构建目录执行
 
@@ -430,7 +438,8 @@ timeout -k 15s 240s torchrun --standalone --nproc-per-node=4 --max-restarts=0 \
 | `dispatch_split` | rank 0 在 dispatch 确认前，其余 rank 在确认后 | 全组拒绝复用 |
 | `dispatch_tail`、`combine_tail` | 通信确认后，当前通信 kernel 尚未返回 | 复用 |
 
-以下选项仅控制真机测试脚本是否进入恢复流程，生产接口统一为 `buf.resume(control)`。
+以下选项仅控制真机测试脚本是否进入恢复流程。该脚本以 Gloo 组初始化，使用 `buf.resume()`
+复用原组。另建的 Gloo 组仅用于测试协调和结果检查。
 
 - 未选择恢复模式时仅验证停卡、重启和探针命中。全组跳过通信进度读取和复用投票，
   记录 `INCONCLUSIVE`。该结果不计入拒绝复用通过项。

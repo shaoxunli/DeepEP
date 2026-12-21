@@ -76,8 +76,12 @@ class BufferLifecycle:
         return self._require_recovery().snapshot(self)
 
     @exclusive
-    def resume(self, control_group) -> bool:
-        """Vote once on reusing a frozen Buffer over a separate, same-order EP Gloo group.
+    def resume(self, control_group=None) -> bool:
+        """Vote once on reusing a frozen Buffer over a healthy CPU process group.
+
+        Omit control_group to reuse an idle Gloo EP group. For HCCL and
+        other EP backends, pass an explicit group supporting CPU int64
+        all_gather. All ranks must select the same group in EP rank order.
 
         Every rank must first call abort_host_wait(), even if idle.
         All ranks must agree to enter before calling. Join old host calls and use

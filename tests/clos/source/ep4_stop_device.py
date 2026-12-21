@@ -341,7 +341,8 @@ def run(args):
     if None in signatures or len(set(signatures)) != 1:
         raise AssertionError(f"unexpected recovery state or resource identity: {signatures}")
     start = time.monotonic()
-    reused = buf.resume(control)
+    # The EP group itself is idle Gloo. The other group only coordinates test probes.
+    reused = buf.resume()
     emit("resume", reused=reused, elapsed_ms=1000 * (time.monotonic() - start))
     if gather(reused) != [phase in REUSABLE] * 4:
         raise AssertionError("unexpected or inconsistent EP4 reuse decision")

@@ -9,6 +9,26 @@ import secrets
 _VOTE_FIELDS = ("rank", "size", "generation", "recovery_id", "submitted_seq", "completed_seq", "order_digest")
 
 
+def _resolve_control_group(buffer, control_group):
+    """Select a CPU vote group without probing it with an extra collective."""
+    import torch.distributed as dist
+
+    group = buffer.group if control_group is None else control_group
+    backend = dist.get_backend(group)
+    if backend not in ("gloo", "cpu:gloo"):
+        if control_group is None:
+            raise ValueError(f"resume() requires an explicit CPU control_group for a {backend} EP group")
+        # An explicit group can route CPU tensors independently of its device backend.
+        device_only = ("hccl", "nccl", "xccl")
+        config = "" if backend in device_only else dist.get_backend_config(group)
+        cpu_backend = next((item.removeprefix("cpu:") for item in config.split(",") if item.startswith("cpu:")), None)
+        if not cpu_backend or cpu_backend in device_only:
+            raise ValueError("control_group must support CPU int64 all_gather")
+    if dist.get_world_size(group) != buffer.num_ranks:
+        raise ValueError("recovery group size must match EP size")
+    return group
+
+
 def _agree(states, size):
     """Accept only a complete set of ordered votes at the same boundary."""
     if len(states) != size or not size:
@@ -87,24 +107,24 @@ class Recovery:
             notify_host_pending=bool(pending),
         )
 
-    def resume(self, buffer, group):
+    def resume(self, buffer, control_group=None):
         import torch
         import torch.distributed as dist
 
-        # Only a successful commit permits another recovery round.
-        eligible = self.frozen and not self.refused
-        self.refused = True
         if not self.frozen:
             # A missing stop callback vetoes reuse even if stopping now succeeds.
+            self.refused = True
             try:
                 self.stop(buffer)
             except Exception:
                 logging.getLogger(__name__).exception("Failed to stop EP rank %s", buffer.rank)
-        if group is None or group is buffer.group or dist.get_backend(group) != "gloo":
-            raise ValueError("resume requires an independent EP Gloo group")
+
+        # Argument errors happen before any record read or vote. Once preparation
+        # starts, only a successful commit can reopen the Buffer.
+        group = _resolve_control_group(buffer, control_group)
+        eligible = self.frozen and not self.refused
+        self.refused = True
         size = buffer.num_ranks
-        if dist.get_world_size(group) != size:
-            raise ValueError("recovery group size must match EP size")
 
         # Read and recheck the frozen record before voting. Even a failed
         # participant must join the same collective with a negative vote.
