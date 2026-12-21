@@ -67,25 +67,19 @@ class BufferLifecycle:
         return self._recovery
 
     @exclusive
-    def freeze(self, recovery_id=None) -> None:
-        """Close communication submission and interrupt mapped notify polling.
-
-        First stop producers. Join host calls before inspecting the record.
-        An optional positive, increasing int64 round ID must agree across ranks.
-        """
-        recovery = self._require_recovery()
-        recovery.freeze(self._native, recovery_id)
-        self._host_wait_aborted = True
+    def _abort_for_recovery(self) -> None:
+        self._require_recovery().stop(self)
 
     @exclusive
-    def get_recovery_state(self) -> dict:
-        """Read local progress on the original device after quiescence. Does not authorize reuse."""
+    def _get_recovery_state(self) -> dict:
+        """Diagnostic snapshot for tests after quiescence. Does not authorize reuse."""
         return self._require_recovery().snapshot(self)
 
     @exclusive
     def resume(self, control_group) -> bool:
         """Vote once on reusing a frozen Buffer over a separate, same-order EP Gloo group.
 
+        Every rank must first call abort_host_wait(), even if idle.
         All ranks must agree to enter before calling. Join old host calls and use
         only a recovery mode that fences old accesses and preserves the original
         device and transport resources. Resume checks communication progress.
@@ -98,12 +92,19 @@ class BufferLifecycle:
     def abort_host_wait(self) -> None:
         """Cancel mapped notify-count polling from another host thread.
 
+        Stop producers first. With fast recovery enabled this also freezes
+        communication submission and starts one local recovery round. Repeated
+        calls before a successful resume do not advance the round.
+
         This is sticky until successful coordinated resume or replacement. It does not stop device
         kernels, abort transfers, or interrupt SDK calls such as a blocking
         count readback. It takes no operation/bootstrap lock.
         Returning from the host wait does not establish device completion or
         guarantee that collective teardown can finish on every rank.
         """
+        if self.enable_fast_recovery:
+            self._abort_for_recovery()
+            return
         native = getattr(self, "_native", None)
         if getattr(self, "_destroyed", True) or native is None:
             raise RuntimeError("Buffer is destroyed")

@@ -9,7 +9,7 @@ import runpy
 import shutil
 import subprocess
 import sys
-from threading import Barrier, local
+from threading import Barrier, Event, local
 from types import SimpleNamespace
 
 import pytest
@@ -227,6 +227,7 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
     backend = buffer if api == "Buffer" else elastic
     ctor = getattr(public, api)
     calls = []
+    waiting, cancelled = Event(), Event()
     monkeypatch.setattr(backend, "_resolve_group_or_comm", lambda group, comm: (0, 4, group))
     monkeypatch.setattr(backend, "get_global_comm_stream", lambda: SimpleNamespace(synchronize=lambda: None))
     monkeypatch.setattr(backend, "_prepare_shmem_bootstrap", lambda *a, **kw: ([1], "group"))
@@ -235,12 +236,17 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
     monkeypatch.setattr(elastic, "_validate_group_consensus", lambda *args: None)
     monkeypatch.setattr(elastic.ElasticBuffer, "barrier", lambda *args, **kwargs: None)
 
+    def freeze_and_cancel():
+        calls.append("freeze")
+        cancelled.set()
+
     def native(*args):
         return SimpleNamespace(
             _enable_fast_recovery=lambda generation: calls.append(generation),
             num_device_aiv=lambda: 64,
             destroy=lambda: None,
-            _freeze=lambda: calls.append("freeze"),
+            abort_host_wait=lambda: calls.append("cancel"),
+            _freeze=freeze_and_cancel,
             abort_local=lambda: None,
         )
 
@@ -248,13 +254,31 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
     options = dict(num_bytes=128 << 20, transport="udma", explicitly_destroy=True)
     default = ctor(object(), **options)
     assert not default.enable_fast_recovery and not calls
+    default.abort_host_wait()
+    assert calls == ["cancel"] and default._host_wait_aborted
     with pytest.raises(RuntimeError, match="enable_fast_recovery"):
         default.resume(object())
     default.destroy()
+    calls.clear()
     enabled = ctor(object(), **options, enable_fast_recovery=True)
     assert enabled.enable_fast_recovery and len(calls) == 1 and calls[0] > 0
+    assert not hasattr(enabled, "freeze")
+    assert not inspect.signature(enabled.abort_host_wait).parameters
     assert list(inspect.signature(enabled.resume).parameters) == ["control_group"]
-    enabled.freeze()
+
+    def poll():
+        enabled._ensure_alive()
+        waiting.set()
+        assert cancelled.wait(5)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiter = pool.submit(poll)
+        assert waiting.wait(5)
+        enabled.abort_host_wait()
+        waiter.result(timeout=5)
+    enabled.abort_host_wait()
+    assert calls[1:] == ["freeze"]
+    assert enabled._recovery.round == 1 and enabled._recovery.frozen and enabled._host_wait_aborted
     with pytest.raises(NotifyWaitAborted):
         enabled.dispatch(None)
     with pytest.raises(RuntimeError, match="frozen"):
@@ -277,6 +301,7 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
         "duplicate",
         "not_frozen",
         "freeze_error",
+        "missed_and_freeze_error",
         "busy_slot",
         "failed_event",
         "other_process",
@@ -329,9 +354,10 @@ def test_ep4_vote(monkeypatch, case):
         submitted = 9 if rank == 0 and case == "offset" else 8
         reads = []
         preparations = []
+        cancellations = []
 
         def freeze():
-            if rank == 0 and case == "freeze_error":
+            if rank == 0 and case in ("freeze_error", "missed_and_freeze_error"):
                 raise RuntimeError("native freeze failed")
 
         def read():
@@ -357,13 +383,14 @@ def test_ep4_vote(monkeypatch, case):
         obj._native = SimpleNamespace(
             _enable_fast_recovery=lambda _: None,
             _freeze=freeze,
+            abort_host_wait=lambda: cancellations.append(rank),
             _recovery_state=read,
             _prepare_resume=prepare,
             _commit_resume=lambda: commits.append(rank),
         )
         assert not obj.enable_fast_recovery
         with pytest.raises(RuntimeError):
-            obj.freeze()
+            obj._get_recovery_state()
         obj._enable_recovery()
         if rank == 0 and case == "generation":
             obj._recovery.generation += 1
@@ -376,17 +403,26 @@ def test_ep4_vote(monkeypatch, case):
             obj._failed_event_tensors = (object(),)
         if rank == 0 and case == "other_process":
             obj._recovery.pid += 1
-        if rank != 0 or case not in ("not_frozen", "freeze_error"):
-            recovery_id = 2 if rank == 0 and case == "round" else 1
-            obj.freeze(1 << 63 if rank == 0 and case == "oversized_round" else recovery_id)
-            obj.freeze()
+        # No public round parameter. Inject a diverging history to exercise the vote.
+        if rank == 0 and case in ("round", "oversized_round"):
+            obj._recovery.round = 1 if case == "round" else (1 << 63) - 1
+        missed = rank == 0 and case in ("not_frozen", "missed_and_freeze_error")
+        if rank == 0 and case == "freeze_error":
+            with pytest.raises(RuntimeError, match="native freeze failed"):
+                obj.abort_host_wait()
+        elif not missed:
+            obj.abort_host_wait()
+            if rank == 0:
+                obj.abort_host_wait()
         if case == "lost_vote":
             with pytest.raises(TimeoutError):
                 obj.resume(control)
         else:
             assert obj.resume(control) == (case == "ready")
         assert worker.gathers == 1
-        if rank == 0 and case in ("not_frozen", "freeze_error", "busy_slot", "failed_event", "other_process"):
+        freeze_failed = rank == 0 and case in ("freeze_error", "missed_and_freeze_error")
+        assert cancellations == ([rank] if freeze_failed else [])
+        if missed or freeze_failed or (rank == 0 and case in ("busy_slot", "failed_event", "other_process")):
             assert not reads
         else:
             assert reads == [rank]
@@ -397,10 +433,14 @@ def test_ep4_vote(monkeypatch, case):
         assert obj._host_wait_aborted == (case != "ready")
         assert (obj._handle_token is token) == (case != "ready")
         if case == "ready":
-            with pytest.raises(ValueError):
-                obj.freeze(1)
+            assert obj._recovery.round == 1
+            obj.abort_host_wait()
+            obj.abort_host_wait()
+            assert obj._get_recovery_state()["recovery_id"] == 2
         elif case == "gap":
             # A retry on the same frozen round must not re-read device state.
+            obj.abort_host_wait()
+            assert obj._recovery.round == 1
             worker.gathers, worker.prepared = 0, False
             assert not obj.resume(control)
             assert worker.gathers == 1 and reads == [rank] and not commits and obj._recovery.frozen

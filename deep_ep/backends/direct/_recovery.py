@@ -52,18 +52,21 @@ class Recovery:
                 buffer._native = None
             raise RuntimeError(f"fast recovery initialization failed: {failures}")
 
-    def freeze(self, native, recovery_id):
+    def stop(self, buffer):
+        # Called under the lifecycle lock, never the dispatch or bootstrap lock.
         if self.frozen:
-            if recovery_id is None or recovery_id == self.round:
-                return
-            raise RuntimeError("a recovery round is already frozen")
-        if recovery_id is None:
-            recovery_id = self.round + 1
-        if type(recovery_id) is not int or recovery_id <= self.round:
-            raise ValueError("recovery_id must increase on every freeze")
-        native._freeze()
-        self.round = recovery_id
+            return
+        buffer._host_wait_aborted = True
         self.frozen = True
+        try:
+            # Closes native ticket issuance and cancels mapped notify polling.
+            buffer._native._freeze()
+        except Exception:
+            # Still interrupt the waiter, but never reuse an unconfirmed freeze.
+            self.refused = True
+            buffer._native.abort_host_wait()
+            raise
+        self.round += 1
 
     def snapshot(self, buffer):
         from .buffer import _is_capturing
@@ -92,14 +95,11 @@ class Recovery:
         eligible = self.frozen and not self.refused
         self.refused = True
         if not self.frozen:
-            # Missing freeze always vetoes reuse. Close the Python gate even
-            # if native freeze fails, then join the vote with the other ranks.
-            buffer._host_wait_aborted = True
+            # A missing stop callback vetoes reuse even if stopping now succeeds.
             try:
-                self.freeze(buffer._native, None)
+                self.stop(buffer)
             except Exception:
-                self.frozen = True
-                logging.getLogger(__name__).exception("Failed to freeze EP rank %s", buffer.rank)
+                logging.getLogger(__name__).exception("Failed to stop EP rank %s", buffer.rank)
         if group is None or group is buffer.group or dist.get_backend(group) != "gloo":
             raise ValueError("resume requires an independent EP Gloo group")
         size = buffer.num_ranks

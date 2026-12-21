@@ -314,26 +314,32 @@ SDK 初始化状态，禁止覆盖另一后端的 QP/heap 配置。必须在整�
 
 ### 中断 notify 主机等待、单边释放与重建
 
-Direct 后端（Global Clos 的 V1/V2）提供以下故障恢复接口。
+Global Clos 的 V1 `Buffer` 和 V2 `ElasticBuffer` 提供三个故障恢复接口。
 
-- `abort_host_wait()` 可由另一个 Python 线程调用，仅设置当前 Buffer 的原子取消标志，
-  不获取通信操作锁，不执行设备同步。正在轮询映射内存的 notify 计数等待抛出
-  `deep_ep.NotifyWaitAborted`；没有取消时仍按原超时规则退出。
+| 接口 | 调用时机 | 结果 |
+|---|---|---|
+| `abort_host_wait()` | 停止新提交后，在各存活 rank 的停止线程调用 | 取消本地 notify 计数轮询。开启快速恢复时还会冻结提交并自动记录恢复轮次 |
+| `resume(control_group)` | 启用跟踪、原资源保留并已隔离旧访问时，由原 EP 全组调用 | 全组返回 `True` 后可复用原 Buffer。返回 `False` 时保持冻结 |
+| `abort_local()` | 放弃复用或成员替换，确认安全清理后由旧实例持有者分别调用 | 单边释放本地实例。框架确认清理完成后，恢复组共同构造新 Buffer |
+
+`abort_host_wait()` 不获取通信操作锁，不执行设备同步。正在轮询映射内存的 notify
+计数等待抛出 `deep_ep.NotifyWaitAborted`。没有取消时仍按原超时规则退出。
 - 可中断的是 UDMA fresh dispatch 的 mapped host-count 路径，包括融合 notify。
   cached/fixed-capacity 路径没有这段计数等待；MTE、禁用 host polling 或映射失败后的
-  阻塞 `.cpu()` 回读、SDK/设备同步不在可中断范围。取消不会停止 kernel 或撤销 WQE。
+  阻塞 `.cpu()` 回读、SDK/设备同步无法通过此接口中断。取消不会停止 kernel 或撤销 WQE。
 - 取消标志持续有效，后续 `dispatch()` 和 `combine()` 会抛出 `deep_ep.NotifyWaitAborted`。
-  `barrier()` 仍可用于设备任务能够正常结束时的集合收尾。调用方须停止提交，
-  等待正在执行的 Python 调用退出，并确认设备任务能够正常结束后再进行集合销毁。
-  **host 取消返回不代表设备已停止；如果某些 rank 未提交后续通信，不能直接假设
-  正常销毁会成功。** 设备停止与单边释放的前提见下文。
+  开启快速恢复后，冻结期间还会拒绝 `barrier()`、`destroy()` 和 `reinitialize()`。
+  调用方须等待旧 Host 调用退出并独立确认设备状态。单边释放的前提见下文。
+
+#### 健康组的计划内重建
+
 - `reinitialize()` 在同一组所有 rank 上以相同顺序调用，使用原构造参数先销毁旧对象的
   native 资源，再返回新的同后端 Buffer。必须接收返回值；旧对象保持 destroyed，
   旧 handle、图捕获及 SHMEM-backed Tensor 不能用于新对象。新 UID 使用原初始化流程生成，
   显式 endpoint 配置也保持原值；构造时依赖的环境配置应保持不变。
 - `reinitialize()` 不要求 `explicitly_destroy=True`，但保留正常销毁的同步和全员参与要求。
   正常 dispatch/combine 不获取新增的生命周期锁；上层必须先停止提交并 join 所有 host 调用，
-  库不自动检测它们是否仍在执行。生命周期锁只防止销毁／重建互相并发。
+  库不自动检测它们是否仍在执行。生命周期锁只协调恢复、销毁和重建等管理操作。
   销毁失败不会开始新建；新建失败时旧对象保持已销毁。
   不支持成员替换、切换 EP group 或重置失效的设备运行时。
 
@@ -355,16 +361,17 @@ control = dist.new_group(ranks=ep_global_ranks, backend="gloo")
 buf = deep_ep.ElasticBuffer(ep_group, num_bytes, machine_type="global_clos",
                             enable_fast_recovery=True, explicitly_destroy=True)
 
-# 故障处理。框架先关闭旧任务提交，在各 rank 的停止回调中执行下行。
-buf.freeze(recovery_id=round_id)  # 组内相同、严格递增的正 int64，自动取消 mapped notify 等待
+# 框架先关闭旧任务提交。各 rank 均执行停止回调，包括当前没有轮询的 rank。
+buf.abort_host_wait()
 
 # 旧 Host 调用退出，框架在独立控制面统一选定保留资源的恢复路径后，全组调用。
 reused = buf.resume(control)
 # 将结果交给框架的恢复控制器。全组成功返回后，丢弃旧输出和 handle，从 fresh dispatch 重新开始。
 ```
 
-- `freeze()` 关闭本地通信提交入口，不等待设备。可选的 `get_recovery_state()` 仅用于诊断，
-  须在冻结、join、隔离旧访问并确认原上下文及设备记录可读后调用。恢复表决已包含读取。
+- 首次调用 `abort_host_wait()` 时，DeepEP 冻结本地通信提交并自动递增恢复轮次。
+  同一轮重复调用不再递增。成功复用后，下一次停止才会开启新一轮。业务无需传入轮次或预读记录。
+  即使没有 Host 轮询，也须在每个 rank 执行停止回调。遗漏任何成员会导致全组拒绝复用。
 - `resume(control_group)` 只接收独立的 Gloo 控制组，调用时会读取原设备的进度记录。
   框架须先停止旧任务提交、等待 Host 调用退出，并在控制面统一决定全组进入或跳过复用。
   仅在平台的恢复流程能隔离旧访问（含 MTE 和远端 DMA）并保留原上下文、内存、通信流、
@@ -384,8 +391,8 @@ reused = buf.resume(control)
   继续禁止提交。禁止用旧域 barrier、`destroy()` 或 `reinitialize()` 验证冻结实例；
   旧访问已隔离且原上下文有效时可按下文执行 `abort_local()`，否则由框架协调重启。
 
-**EP4 验证**　在普通构建上使用 `--smoke` 验证正常边界复用，以及仅 rank 0 的恢复轮次
-与其他成员不一致时全组拒绝复用。
+**EP4 验证**　在普通构建上使用 `--smoke` 验证连续两轮复用。仅 rank 0 重复调用
+`abort_host_wait()` 时轮次仍然一致。第三轮 rank 0 跳过停止回调，预期全组拒绝复用。
 完整注入仅在单独的测试构建启用。按项目要求准备 SDK 和依赖后，在干净构建目录执行
 
 ```bash
@@ -442,8 +449,8 @@ UB、发送提交后不再读取的 WQE 暂存区或 barrier 原有的 32 字节
 不改写恢复记录。探针在有界等待结束后写离开标记，避免把自然结束当作强制中断。
 该测试只覆盖列出的协议边界，不能证明任意指令处强停都能安全复用。
 
-**设备强制停止后的限制：** `abort_host_wait()` 只中断 CPU 轮询，与上层的设备停止、
-kernel 强制终止或设备 reset 不同。如果设备 kernel 在 SHMEM 同步过程中被停止，
+**设备强制停止后的限制**　`abort_host_wait()` 在 Host 侧生效，不会停止设备或清空在途请求。
+如果设备 kernel 在 SHMEM 同步过程中被停止，
 各 rank 的 barrier 轮次和信号槽可能只完成部分更新。旧实例上的下一次设备 barrier
 不具备修复这些状态的能力，可能继续等待或超时；不能把“再做一次全卡同步”作为恢复保证。
 
@@ -464,7 +471,7 @@ Buffer 的 ACL 设备上下文，退出图捕获，并停用旧 handle、图及 
 缺少单边释放接口，调用会在销毁前报错。
 
 新一轮由框架建立可用的 process group，所有新成员共同调用 Buffer 构造函数，
-获得新的堆、链路和 handle。`reinitialize()` 用于旧成员均健康的集合式重建。
+获得新的堆和链路。首次 fresh dispatch 自动生成新 handle。`reinitialize()` 用于旧成员均健康的集合式重建。
 若进程中还保留其他旧域实例，构造仍会校验组身份和各 rank 的可用实例编号。不要
 通过忽略这些校验将替换进程接入旧域。
 
@@ -477,21 +484,19 @@ python tests/clos/source/test_multi_buffer.py --api v2 --ep-size 4 --cycles 1 --
 ```python
 from deep_ep import NotifyWaitAborted
 
-# 通信线程：捕获主动取消，与原有超时异常分别处理。
-try:
-    result = buffer.dispatch(x, topk_idx=topk_idx, num_experts=256)
-except NotifyWaitAborted:
-    pass  # 通知上层停止流程；此处不代表设备工作已完成。
+def stop_callback(buffer):
+    # 框架先停止新提交。启用跟踪时此调用同时冻结本地通信。
+    buffer.abort_host_wait()
 
-# 停止线程：只中断当前 Buffer 的 host 计数等待。
-buffer.abort_host_wait()
-
-# 独立的正常重建流程：所有 rank 都可用，上层已停止提交并 join 所有 host 调用，
-# 已确认既有设备工作正常完成，且没有强制停止 kernel/reset 设备。
-# 不要将这行无条件放到上面的异常处理里。
-buffer = buffer.reinitialize()
+def dispatch_step(buffer, x, topk_idx, stop_requested):
+    try:
+        return buffer.dispatch(x, topk_idx=topk_idx, num_experts=256)
+    except NotifyWaitAborted:
+        if not stop_requested.is_set():
+            raise
+        return None  # 本次调度已取消，框架仍需确认设备和远端访问状态。
 ```
 
-远端验证需配套重编 Host 扩展和 kernel，以匹配 permute/unpermute 的导出符号。先验证正常
-fresh/cached/combine 与多轮重建，再验证另一线程的取消响应和新旧 handle 隔离；
-取消后不得直接宣称故障域可以正常销毁。
+部署时须确保 Python 包、Host 扩展和 kernel 版本匹配。先验证正常 fresh/cached/combine
+与多轮重建，再验证另一线程的取消响应和新旧 handle 隔离。仅凭 Host 轮询已取消，
+无法确认旧通信域可以正常销毁。

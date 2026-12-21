@@ -56,7 +56,7 @@ def ep4_case(api, ep, rank):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--smoke", action="store_true", help="use completed boundaries and a recovery round mismatch")
+    parser.add_argument("--smoke", action="store_true", help="use completed boundaries and one missing stop callback")
     parser.add_argument("--api", choices=("v1", "v2"), default="v2")
     args = parser.parse_args()
     if int(os.environ["WORLD_SIZE"]) != 4 or int(os.environ["LOCAL_WORLD_SIZE"]) != 4:
@@ -71,13 +71,18 @@ def main():
     control = dist.new_group(list(range(4)), backend="gloo", timeout=timedelta(seconds=90))
     cfg, create, check_pair = ep4_case(args.api, ep, rank)
 
-    def inspect(owner, round_id):
-        owner.freeze(round_id)
+    def stop_and_inspect(owner, round_id, *, skip_stop=False):
+        if not skip_stop:
+            owner.abort_host_wait()
+            if rank == 0:
+                owner.abort_host_wait()  # A repeated stop on one rank must not advance the round.
         # The test never kills the device. In a real incident the framework
         # must separately prove quiescence, including remote accesses.
         torch.npu.synchronize()
         dist.barrier(group=control)
-        state = owner.get_recovery_state()
+        if skip_stop:
+            return None
+        state = owner._get_recovery_state()
         assert state["recovery_id"] == round_id
         print(json.dumps(state, sort_keys=True), flush=True)
         return state
@@ -112,7 +117,7 @@ def main():
                 raise AssertionError("no mapped wait injection; check the test build and host polling")
             finally:
                 os.environ.pop("DEEPEP_TEST_CANCEL_NOTIFY")
-        state = inspect(buf, round_id)
+        state = stop_and_inspect(buf, round_id)
         assert state["submitted_seq"] == state["completed_seq"] == expected
         assert state["notify_host_pending"] == (not args.smoke)
         assert generation is None or state["generation"] == generation
@@ -135,8 +140,8 @@ def main():
         expected += 6
 
     # The injection build suppresses rank 0's acknowledgement. A later
-    # barrier must not fill the gap. Smoke instead gives rank 0 a different
-    # recovery round while all ranks have matching completed sequences.
+    # barrier must not fill the gap. In smoke mode rank 0 skips the stop
+    # callback while all ranks have matching completed sequences.
     if not args.smoke and rank == 0:
         os.environ["DEEPEP_TEST_DROP_DISPATCH_ACK"] = "1"
     try:
@@ -144,14 +149,15 @@ def main():
     finally:
         os.environ.pop("DEEPEP_TEST_DROP_DISPATCH_ACK", None)
     buf.barrier()
-    state = inspect(buf, 4 if args.smoke and rank == 0 else 3)
-    assert state["submitted_seq"] == expected + 3 and state["generation"] == generation
-    assert state["completed_seq"] == expected + (1 if rank == 0 and not args.smoke else 3)
+    state = stop_and_inspect(buf, 3, skip_stop=args.smoke and rank == 0)
     reused = buf.resume(control)
     assert not reused
     assert_closed(buf)
     # A veto preserves the frozen record, including on peers that prepared successfully.
-    assert buf.get_recovery_state() == state
+    frozen = buf._get_recovery_state()
+    assert state is None or frozen == state
+    assert frozen["submitted_seq"] == expected + 3 and frozen["generation"] == generation
+    assert frozen["completed_seq"] == expected + (1 if rank == 0 and not args.smoke else 3)
     dist.barrier(group=control)
     buf.abort_local()
     dist.barrier(group=control)

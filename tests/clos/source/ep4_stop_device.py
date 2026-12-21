@@ -170,19 +170,19 @@ def stop_and_restart(npu, device, gather, emit):
             raise RuntimeError(f"{name} failed or returned an unknown result: {outcomes}")
 
 
-def submit_and_freeze(buf, cfg, rank, warm, phase, target, read):
+def submit_and_abort_wait(buf, cfg, rank, warm, phase, target, read):
     import torch
     from deep_ep.errors import NotifyWaitAborted
     import test_multi_buffer as checks
 
-    def freeze_in_window():
+    def abort_in_window():
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             words = read()
             if target.matches(words) or any(words[4:]):
                 break
             time.sleep(0.0002)
-        buf.freeze(1)
+        buf.abort_host_wait()
 
     if phase == "idle":
         # Positive control: allow the device to write BOTH stamps before stop.
@@ -190,13 +190,13 @@ def submit_and_freeze(buf, cfg, rank, warm, phase, target, read):
         out = checks.dispatch(buf, cfg, rank, -2.0)
         checks.check_dispatch(out, cfg, rank, -2.0)
         torch.npu.synchronize()
-        buf.freeze(1)
+        buf.abort_host_wait()
         return out
     if phase.startswith("notify_"):
-        # Only this path blocks the Host in mapped notify. Freeze from a
+        # Only this path blocks the Host in mapped notify. Cancel from a
         # second Host thread, then join before stopping the local device.
         with ThreadPoolExecutor(max_workers=1) as pool:
-            callback = pool.submit(freeze_in_window)
+            callback = pool.submit(abort_in_window)
             try:
                 out = checks.dispatch(buf, cfg, rank, -2.0)
             except NotifyWaitAborted:
@@ -214,7 +214,7 @@ def submit_and_freeze(buf, cfg, rank, warm, phase, target, read):
     else:
         handle = warm[3] if phase.startswith("cached_") else None
         pending = checks.dispatch(buf, cfg, rank, -2.0, handle=handle)
-    freeze_in_window()
+    abort_in_window()
     return pending
 
 
@@ -289,7 +289,7 @@ def run(args):
 
     emit("armed", target=target._asdict(), workspace=address, stream=stream_address, generation=generation)
     dist.barrier(group=control)
-    pending = submit_and_freeze(buf, cfg, rank, warm, phase, target, read)
+    pending = submit_and_abort_wait(buf, cfg, rank, warm, phase, target, read)
     # Except for the idle control, never synchronize or wait on the device before stop.
     before = read()
     host_ok = not phase.startswith("notify_") or pending is None
@@ -317,7 +317,7 @@ def run(args):
         inconclusive("MISSED", after_sync=final)
     # A stopped task may have been replayed on restart. Check the exact
     # ticket and the notify wait state before letting anyone attempt reuse.
-    state = buf.get_recovery_state()
+    state = buf._get_recovery_state()
     emit("frozen", state=state, marker=final, expected_reuse=phase in REUSABLE)
     slot = getattr(buf, "_slot", None)
     valid = (
