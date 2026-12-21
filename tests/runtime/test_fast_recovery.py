@@ -1,6 +1,7 @@
 """CPU tests for progress tracking and the two control-plane votes."""
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import runpy
@@ -74,6 +75,52 @@ def test_stop_device_coordination(failure):
     if failure in ("none", "restart"):
         expected += ["restart_device", "gather"]
     assert events == expected
+
+
+@pytest.mark.parametrize("fault", ["none", "no_counts", "wrong_count", "wrong_vote", "partial_golden", "launcher"])
+def test_stop_suite_gates_on_both_idle_controls(monkeypatch, tmp_path, fault):
+    script = runpy.run_path(str(Path(__file__).resolve().parents[1] / "clos/source/ep4_stop_device.py"))
+    seen = []
+
+    def launch(command, *, check, **kwargs):
+        api, phase = (command[command.index(flag) + 1] for flag in ("--api", "--phase"))
+        seen.append((api, phase))
+        assert check and "--experimental-resume" in command and "--exclusive-devices" in command
+        assert "--confirm-fenced-and-preserved" not in command
+        case = Path(command[command.index("--rank-logs") + 1])
+        reuse = phase in script["REUSABLE"]
+        for rank in range(4):
+            bad = (api, phase, rank) == ("v1", "idle", 3)
+            if bad and fault == "launcher":
+                raise subprocess.CalledProcessError(1, command)
+            target = script["window_for"](phase, rank, 7 if api == "v2" else 6)
+            state = dict(submitted_seq=target.submitted, completed_seq=target.completed)
+            if bad and fault == "wrong_count":
+                state["completed_seq"] -= 1
+            records = [dict(event="stop_device", ok=True), dict(event="restart_device", ok=True)]
+            if not bad or fault != "no_counts":
+                records.append(dict(event="frozen", state=state))
+            records.append(dict(event="resume", reused=False if bad and fault == "wrong_vote" else reuse))
+            if reuse:
+                records.append(dict(event="reuse_checked", old_handle_rejected=True))
+                records.append(dict(event="golden_pass", delta=4.0))
+                if not bad or fault != "partial_golden":
+                    records.append(dict(event="golden_pass", delta=8.0))
+            verdict = "EXPERIMENTAL_PASS_REUSED" if reuse else "EXPERIMENTAL_PASS_REFUSED"
+            records.append(dict(event=verdict, frozen=not reuse))
+            with (case / f"rank-{rank}.jsonl").open("x", encoding="utf-8") as log:
+                for record in records:
+                    print(json.dumps(dict(api=api, phase=phase, rank=rank, mode="experimental", **record)), file=log)
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    if fault == "none":
+        script["run_suite"](tmp_path / "suite")
+        assert len(set(seen)) == len(seen) == 23 and ("v1", "barrier") not in seen
+    else:
+        with pytest.raises(subprocess.CalledProcessError if fault == "launcher" else RuntimeError):
+            script["run_suite"](tmp_path / "suite")
+        assert len(seen) == 2
+    assert seen[:2] == [("v2", "idle"), ("v1", "idle")]
 
 
 @pytest.mark.parametrize("probe", [False, True])

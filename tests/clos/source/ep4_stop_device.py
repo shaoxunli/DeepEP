@@ -2,6 +2,12 @@
 
 Use dedicated, disposable devices. See docs/machine_backends.md for the test build,
 isolation contract and external timeout. Never use the stopped EP for coordination.
+
+On four isolated, restartable test devices, run outside torchrun:
+    python tests/clos/source/ep4_stop_device.py --exclusive-devices --experimental-resume --suite results
+
+This experiment supplies the two external preconditions as hypotheses to the
+real resume call. A successful run cannot certify DMA isolation or link health.
 """
 
 import argparse
@@ -9,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import json
 import os
+from pathlib import Path
+import subprocess
 import sys
 import time
 import traceback
@@ -44,6 +52,79 @@ PHASES = (
     "combine_tail",
 )
 REUSABLE = {"idle", "notify_tail", "dispatch_tail", "combine_tail"}
+
+
+def run_suite(output):
+    """A separate disposable EP per window. Both idle controls must pass first."""
+    output.mkdir(parents=True, exist_ok=False)
+    for phase in PHASES:
+        for api in ("v2", "v1"):
+            if phase == "barrier" and api == "v1":
+                continue
+            case = output / f"{api}-{phase}"
+            case.mkdir()
+            print(f"Starting {case}", flush=True)
+            command = [
+                "timeout",
+                "-k",
+                "15s",
+                "240s",
+                sys.executable,
+                "-m",
+                "torch.distributed.run",
+                "--standalone",
+                "--nproc-per-node=4",
+                "--max-restarts=0",
+                str(Path(__file__).resolve()),
+                "--api",
+                api,
+                "--phase",
+                phase,
+                "--exclusive-devices",
+                "--experimental-resume",
+                "--rank-logs",
+                str(case),
+            ]
+            with (case / "launcher.log").open("x", encoding="utf-8") as log:
+                subprocess.run(command, check=True, stdout=log, stderr=subprocess.STDOUT)
+
+            # Check actual receipts as well as the launcher exit code. Never
+            # advance on a missing rank, a skipped vote or partial golden checks.
+            counts = []
+            for rank in range(4):
+                path = case / f"rank-{rank}.jsonl"
+                events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+                counts.append(verify_evidence(events, api, phase, rank))
+            print(f"Verified {case} (submitted, completed)={counts} {events[-1]['event']}", flush=True)
+
+
+def verify_evidence(events, api, phase, rank):
+    expected_reuse = phase in REUSABLE
+    verdict = "EXPERIMENTAL_PASS_REUSED" if expected_reuse else "EXPERIMENTAL_PASS_REFUSED"
+    if (
+        not events
+        or events[-1]["event"] != verdict
+        or any((e["api"], e["phase"], e["rank"], e["mode"]) != (api, phase, rank, "experimental") for e in events)
+    ):
+        raise RuntimeError(f"missing or unexpected verdict for {api} {phase} rank {rank}")
+    device_calls = [(e["event"], e["ok"]) for e in events if e["event"] in ("stop_device", "restart_device")]
+    if device_calls != [("stop_device", True), ("restart_device", True)]:
+        raise RuntimeError(f"incomplete stop/restart for {api} {phase} rank {rank}")
+    states = [e["state"] for e in events if e["event"] == "frozen"]
+    votes = [e["reused"] for e in events if e["event"] == "resume"]
+    handles = [e["old_handle_rejected"] for e in events if e["event"] == "reuse_checked"]
+    golden = [e["delta"] for e in events if e["event"] == "golden_pass"]
+    counts = [(s["submitted_seq"], s["completed_seq"]) for s in states]
+    target = window_for(phase, rank, int(api == "v2") + 6)
+    if (
+        counts != [(target.submitted, target.completed)]
+        or votes != [expected_reuse]
+        or handles != ([True] if expected_reuse else [])
+        or (not expected_reuse and events[-1].get("frozen") is not True)
+        or golden != ([4.0, 8.0] if expected_reuse else [])
+    ):
+        raise RuntimeError(f"incomplete evidence for {api} {phase} rank {rank}: {counts=} {votes=} {golden=}")
+    return counts[0]
 
 
 def window_for(phase, rank, base):
@@ -148,12 +229,23 @@ def run(args):
 
     rank, device = int(os.environ["RANK"]), int(os.environ["LOCAL_RANK"])
     phase = args.phase
+    mode = args.mode
     if not all(callable(getattr(torch_npu.npu, name, None)) for name in ("stop_device", "restart_device")):
         raise RuntimeError("this torch_npu does not expose stop_device and restart_device")
 
+    log = None
+    if args.rank_logs is not None:
+        args.rank_logs.mkdir(parents=True, exist_ok=True)
+        log = (args.rank_logs / f"rank-{rank}.jsonl").open("x", encoding="utf-8")
+
     def emit(event, **values):
-        record = dict(api=args.api, phase=phase, rank=rank, device=device, event=event, time_ns=time.time_ns())
-        print(json.dumps({**record, **values}), flush=True)
+        record = dict(
+            api=args.api, phase=phase, rank=rank, device=device, mode=mode, event=event, time_ns=time.time_ns()
+        )
+        line = json.dumps({**record, **values})
+        if log is not None:
+            print(line, file=log, flush=True)
+        print(line, flush=True)
 
     torch.npu.set_device(device)
     # No HCCL or SHMEM traffic for failure detection, recovery votes or verdicts.
@@ -172,6 +264,8 @@ def run(args):
         # all references until process exit.
         os._exit(2)
 
+    if len(set(gather((args.api, phase, mode)))) != 1:
+        raise RuntimeError("all four ranks must select the same API, stop phase and recovery mode")
     cfg, create, check_pair = ep4_case(args.api, dist.group.WORLD, rank)
     buf = create(enable_fast_recovery=True, combine_notify=True)
     native = buf._native
@@ -210,13 +304,16 @@ def run(args):
 
     # Neither Gloo nor a successful restart proves that old peer writes
     # stopped, or that the original memory, queues and links survived.
-    certified = all(gather(args.confirm_fenced_and_preserved))
-    if not certified:
+    if mode not in ("confirmed", "experimental"):
         untrusted_reuse = buf.resume(control, old_accesses_stopped=False, resources_preserved=False)
         if any(gather(untrusted_reuse)):
             raise AssertionError("untrusted device admitted to recovery")
         inconclusive("INCONCLUSIVE", reason="external guarantees unavailable", reused=False)
 
+    # In the explicit lab mode the two external guarantees are hypotheses.
+    # All four ranks must finish local synchronization and still hit the
+    # intended window before any rank reads its real recovery record.
+    emit("preconditions", platform_confirmed=mode == "confirmed", experimental_assumptions=mode == "experimental")
     torch.npu.synchronize()
     final = read()
     if not all(gather(hit(final))):
@@ -224,7 +321,8 @@ def run(args):
     # A stopped task may have been replayed on restart. Check the exact
     # ticket and the notify wait state before letting anyone attempt reuse.
     state = buf.get_recovery_state()
-    emit("frozen", state=state, marker=final)
+    emit("frozen", state=state, marker=final, expected_reuse=phase in REUSABLE)
+    slot = getattr(buf, "_slot", None)
     valid = (
         state["rank"] == rank
         and state["size"] == 4
@@ -233,6 +331,9 @@ def run(args):
         and state["submitted_seq"] == target.submitted
         and state["completed_seq"] == target.completed
         and state["notify_host_pending"] == phase.startswith("notify_")
+        and (slot is None or slot.state.value == "free")
+        and getattr(buf, "_failed_event_tensors", None) is None
+        and not buf._recovery.refused
         and native.get_workspace_ptr() == address
         and stream.npu_stream == stream_address
         and torch.npu.current_device() == device
@@ -255,6 +356,12 @@ def run(args):
             pass
         else:
             raise AssertionError("refused Buffer is no longer frozen")
+        if mode == "experimental":
+            # Do not finalize or abort an unverified, interrupted domain.
+            # Leave the frozen Buffer intact until its disposable worker exits.
+            emit("EXPERIMENTAL_PASS_REFUSED", reused=False, frozen=True)
+            dist.barrier(group=control)
+            os._exit(0)
         dist.barrier(group=control)
         buf.abort_local()
         verdict = "PASS_REFUSED"
@@ -274,6 +381,7 @@ def run(args):
                 raise
         else:
             raise AssertionError("old handle accepted")
+        emit("reuse_checked", workspace=address, stream=stream_address, old_handle_rejected=True)
         dist.barrier(group=control)
         for delta in (4.0, 8.0):
             start = time.monotonic()
@@ -282,26 +390,51 @@ def run(args):
             emit("golden_pass", delta=delta, elapsed_ms=1000 * (time.monotonic() - start))
         dist.barrier(group=control)
         buf.destroy()
-        verdict = "PASS_REUSED"
+        verdict = "EXPERIMENTAL_PASS_REUSED" if mode == "experimental" else "PASS_REUSED"
 
     del pending
     dist.barrier(group=control)
     dist.destroy_process_group(control)
     dist.destroy_process_group()
     emit(verdict, reused=reused)
+    if log is not None:
+        log.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--api", choices=("v1", "v2"), default="v2")
-    parser.add_argument("--phase", choices=PHASES, required=True)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--api", choices=("v1", "v2"), help="single phase only (default v2)")
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--phase", choices=PHASES)
+    selection.add_argument(
+        "--suite", type=Path, help="run outside torchrun, both idle controls first, in a new directory"
+    )
+    parser.add_argument("--rank-logs", type=Path, help="write one JSONL per rank for a single phase")
     parser.add_argument("--exclusive-devices", action="store_true", help="allow real stop on four dedicated test NPUs")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    parser.set_defaults(mode="unconfirmed")
+    mode.add_argument(
         "--confirm-fenced-and-preserved",
-        action="store_true",
+        action="store_const",
+        dest="mode",
+        const="confirmed",
         help="platform guarantees no old access after stop and survival of original context, memory, streams and links",
     )
+    mode.add_argument(
+        "--experimental-resume",
+        action="store_const",
+        dest="mode",
+        const="experimental",
+        help="disposable isolated EP4 only: assume fencing and resource survival to exercise real resume, never certify them",
+    )
     args = parser.parse_args()
+    if args.suite is not None:
+        if not args.exclusive_devices or args.mode != "experimental":
+            parser.error("--suite requires --exclusive-devices --experimental-resume")
+        if args.api or args.rank_logs or "LOCAL_RANK" in os.environ:
+            parser.error("launch --suite once outside torchrun, without --api or --rank-logs")
+        return run_suite(args.suite)
+    args.api = args.api or "v2"
     if not args.exclusive_devices or os.environ.get("WORLD_SIZE") != "4" or os.environ.get("LOCAL_WORLD_SIZE") != "4":
         parser.error("requires --exclusive-devices and torchrun --standalone --nproc-per-node=4")
     if args.api == "v1" and args.phase == "barrier":
