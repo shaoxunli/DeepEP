@@ -235,11 +235,14 @@ class Buffer(BufferLifecycle):
         self._failed_event_tensors: Optional[Tuple[Any, ...]] = None
         self._kernel_trace = None
         self._trace_session = None
-        from ...utils.kernel_trace import _recorder_enabled, attach_trace_session
+        from ...utils.kernel_trace import _recorder_enabled
 
         trace_enabled = resolved_transport == "udma" and _recorder_enabled()
         native_type = get_native_class("BufferRuntime")
-        with _BOOTSTRAP_LOCK:
+        auto_policy = self._udma_auto_policy
+
+        # Capture the resolved configuration, never the old SHMEM UID or runtime.
+        def create_native():
             unique_id, bootstrap_key = _prepare_shmem_bootstrap(
                 resolved_group,
                 comm,
@@ -256,13 +259,9 @@ class Buffer(BufferLifecycle):
                 shmem_init_timeout_secs=shmem_init_timeout_secs,
                 trace_enabled=trace_enabled,
                 enable_fast_recovery=enable_fast_recovery,
-                **(
-                    {"udma_auto_options": self._udma_auto_policy.signature()}
-                    if self._udma_auto_policy is not None
-                    else {}
-                ),
+                **({"udma_auto_options": auto_policy.signature()} if auto_policy is not None else {}),
             )
-            self._native = native_type(
+            return native_type(
                 rank,
                 resolved_num_ranks,
                 resolved_num_bytes,
@@ -277,26 +276,38 @@ class Buffer(BufferLifecycle):
                 # Older manual options omit trailing defaults. Fill them before
                 # appending the resource flag so it cannot become a QP count.
                 *(peer_options + (0, 0, 0, 0, 1, 1)[len(peer_options) :]),
-                self._udma_auto_policy is not None,
-                self._udma_auto_policy.reservation_spec() if self._udma_auto_policy is not None else "",
+                auto_policy is not None,
+                auto_policy.reservation_spec() if auto_policy is not None else "",
                 combine_notify,
                 False,  # V1 does not fuse layout/notify.
                 shmem_init_timeout_secs,
             )
+
+        with _BOOTSTRAP_LOCK:
+            self._native = create_native()
             if enable_fast_recovery:
+                self._runtime_factory = create_native
+                self._trace_enabled = trace_enabled
                 self._enable_recovery()
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
                 mapping_check(comm if comm is not None else resolved_group)
-            # Slot/generation tracks one layout -> dispatch -> combine session.
-            # The native runtime owns the symmetric workspace itself.
-            self._slot = Slot(0, owner=self, native_resources=self._native)
-            self._communication_stream = get_global_comm_stream()
+            self._bind_runtime()
             if trace_enabled:
-                self._kernel_trace, self._trace_session = attach_trace_session(
-                    load_native_module(), resolved_group, rank, resolved_num_ranks, _bootstrap_all_gather, comm=comm
-                )
+                self._attach_runtime_trace(comm)
         initialize_api_statistics()
+
+    def _bind_runtime(self):
+        # A new Slot must point at the original Python owner and the new heap.
+        self._slot = Slot(0, owner=self, native_resources=self._native)
+        self._communication_stream = get_global_comm_stream()
+
+    def _attach_runtime_trace(self, comm=None):
+        from ...utils.kernel_trace import attach_trace_session
+
+        self._kernel_trace, self._trace_session = attach_trace_session(
+            load_native_module(), self.group, self.rank, self.num_ranks, _bootstrap_all_gather, comm=comm
+        )
 
     @property
     def udma_auto_policy(self):

@@ -54,6 +54,17 @@ def ep4_case(api, ep, rank):
     return cfg, create, check_pair
 
 
+def check_old_handle(buf, cfg, rank, handle):
+    try:
+        checks.dispatch(buf, cfg, rank, handle=handle)
+    except ValueError as exc:
+        expected = "current V1 handle" if cfg.api == "v1" else "different ElasticBuffer"
+        if expected not in str(exc):
+            raise
+    else:
+        raise AssertionError("pre-recovery handle was accepted")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true", help="use completed boundaries and one missing stop callback")
@@ -97,6 +108,7 @@ def main():
     buf = create(enable_fast_recovery=True, combine_notify=True)
     other = create()
     assert not other.enable_fast_recovery
+    alias = buf
     native = buf._native
     address = native.get_workspace_ptr()
     previous = check_pair(buf, 0.0)[3]
@@ -125,18 +137,13 @@ def main():
         assert_closed(buf)
         check_pair(other, 16.0)
         # HCCL EP groups require an explicit CPU group for recovery.
-        reused = buf.resume(control_group=control)
-        assert reused
+        if buf.resume(control_group=control) is not True:
+            raise AssertionError("resume did not complete")
         # Test harness only. Wait for all workers to finish their local commit
         # before exercising communication on the recovered Buffer.
         dist.barrier(group=control)
         assert buf._native is native and native.get_workspace_ptr() == address
-        try:
-            checks.dispatch(buf, cfg, rank, handle=previous)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("handle from before rollback was accepted")
+        check_old_handle(buf, cfg, rank, previous)
         previous = check_pair(buf, 2.0 * round_id)[3]
         expected += 6
 
@@ -151,16 +158,39 @@ def main():
         os.environ.pop("DEEPEP_TEST_DROP_DISPATCH_ACK", None)
     buf.barrier()
     state = stop_and_inspect(buf, 3, skip_stop=args.smoke and rank == 0)
-    reused = buf.resume(control)
-    assert not reused
-    assert_closed(buf)
-    # A veto preserves the frozen record, including on peers that prepared successfully.
-    frozen = buf._get_recovery_state()
-    assert state is None or frozen == state
-    assert frozen["submitted_seq"] == expected + 3 and frozen["generation"] == generation
-    assert frozen["completed_seq"] == expected + (1 if rank == 0 and not args.smoke else 3)
-    dist.barrier(group=control)
-    buf.abort_local()
+    if args.smoke:
+        try:
+            buf.resume(control)
+        except RuntimeError as exc:
+            if "unsafe recovery vote" not in str(exc):
+                raise
+        else:
+            raise AssertionError("missing stop was accepted")
+        assert_closed(buf)
+        frozen = buf._get_recovery_state()
+        assert state is None or frozen == state
+        assert frozen["submitted_seq"] == frozen["completed_seq"] == expected + 3
+        assert frozen["generation"] == generation
+        dist.barrier(group=control)
+        buf.abort_local()
+    else:
+        assert state["submitted_seq"] == expected + 3 and state["generation"] == generation
+        assert state["completed_seq"] == expected + (1 if rank == 0 else 3)
+        if buf.resume(control) is not True:
+            raise AssertionError("rebuild did not complete")
+        dist.barrier(group=control)
+        assert alias is buf and alias._native is not native
+        assert alias._recovery.generation != generation and alias._native.get_workspace_ptr()
+        check_old_handle(alias, cfg, rank, previous)
+        check_pair(alias, 10.0)
+        rebuilt = alias._native
+        fresh_state = stop_and_inspect(alias, 1)
+        assert fresh_state["submitted_seq"] == fresh_state["completed_seq"] == int(args.api == "v2") + 6
+        if alias.resume(control) is not True or buf._native is not rebuilt:
+            raise AssertionError("new runtime could not be reused")
+        dist.barrier(group=control)
+        check_pair(buf, 12.0)
+        buf.destroy()
     dist.barrier(group=control)
     check_pair(other, 32.0)
     other.destroy()

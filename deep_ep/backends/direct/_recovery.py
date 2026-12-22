@@ -1,5 +1,6 @@
-"""Collective decisions for frozen Global Clos buffers. Never use the old SHMEM group here."""
+"""Recovery of frozen Global Clos buffers without a collective on the old SHMEM instance."""
 
+from contextlib import contextmanager
 import logging
 import os
 import secrets
@@ -29,21 +30,94 @@ def _resolve_control_group(buffer, control_group):
     return group
 
 
-def _agree(states, size):
-    """Accept only a complete set of ordered votes at the same boundary."""
+def _needs_rebuild(states, size):
+    """Distinguish interrupted communication from an unsafe or unrelated vote."""
     if len(states) != size or not size:
-        return False
-    boundary = None
+        raise RuntimeError("incomplete recovery vote")
+    identities = set()
+    boundaries = set()
+    incomplete = False
     for rank, state in enumerate(states):
         if not state or state["rank"] != rank or state["size"] != size:
-            return False
-        if state["submitted_seq"] != state["completed_seq"]:
-            return False
-        current = (state["generation"], state["recovery_id"], state["submitted_seq"], state["order_digest"])
-        if boundary is not None and current != boundary:
-            return False
-        boundary = current
-    return True
+            raise RuntimeError(f"unsafe recovery vote or invalid EP order at rank {rank}")
+        generation, round_id = state["generation"], state["recovery_id"]
+        submitted, completed, digest = state["submitted_seq"], state["completed_seq"], state["order_digest"]
+        if generation <= 0 or round_id <= 0 or digest < 0 or not 0 <= completed <= submitted:
+            raise RuntimeError(f"invalid recovery vote at rank {rank}")
+        identities.add((generation, round_id))
+        boundaries.add((submitted, digest))
+        incomplete |= submitted != completed
+    # Never release anything until every vote identifies the same frozen Buffer.
+    if len(identities) != 1:
+        raise RuntimeError("recovery votes disagree on Buffer generation or recovery round")
+    return incomplete or len(boundaries) != 1
+
+
+def _gather(group, size, vote):
+    import torch
+    import torch.distributed as dist
+
+    votes = torch.empty((size, vote.numel()), dtype=torch.int64, device="cpu")
+    dist.all_gather(list(votes.unbind()), vote, group=group)
+    return votes.tolist()
+
+
+@contextmanager
+def _rebuild_stage(group, size, name):
+    """Do not enter the next collective when another rank failed locally."""
+    import torch
+
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    status = torch.tensor([int(error is None)], dtype=torch.int64, device="cpu")
+    failed = [rank for rank, (ok,) in enumerate(_gather(group, size, status)) if ok != 1]
+    if failed:
+        raise RuntimeError(f"Buffer rebuild failed during {name} on EP ranks {failed}") from error
+
+
+def _rebuild(buffer, group):
+    from deep_ep._backend_lock import LOCK
+
+    size = buffer.num_ranks
+    with LOCK:
+        # abort_local is reentrant under both lifecycle and bootstrap locks.
+        # It leaves public operations closed until the final readiness vote.
+        with _rebuild_stage(group, size, "local release"):
+            buffer.abort_local()
+
+        tracked = False
+        try:
+            with _rebuild_stage(group, size, "runtime setup"):
+                recovery = Recovery(buffer)
+                buffer._native = buffer._runtime_factory()
+                buffer._native._enable_fast_recovery(recovery.generation)
+                tracked = True
+                buffer._bind_runtime()
+                token = object()
+            if buffer._sync_rebuilt_runtime is not None:
+                with _rebuild_stage(group, size, "initial synchronization"):
+                    buffer._sync_rebuilt_runtime()
+            if buffer._trace_enabled:
+                with _rebuild_stage(group, size, "trace attachment"):
+                    buffer._attach_runtime_trace()
+        except Exception:
+            # A partial runtime must never take the collective GC path. Once
+            # device work may have started, only explicit, fenced cleanup is safe.
+            if tracked:
+                buffer._native._freeze()
+                buffer._release_local_references()
+            elif buffer._native is not None:
+                # Tracking failed before any new device operation could be issued.
+                buffer.abort_local()
+            raise
+
+        buffer._handle_token = token
+        buffer._recovery = recovery
+        buffer._locally_aborted = buffer._host_wait_aborted = False
+        buffer._destroyed = False
 
 
 class Recovery:
@@ -57,6 +131,10 @@ class Recovery:
         # Shared random incarnation, including for explicit bootstrap endpoints.
         nonce = secrets.randbits(62) + 1 if buffer.rank == 0 else None
         self.generation = _bootstrap_all_gather(buffer.group, None, buffer.num_ranks, nonce)[0]
+
+    def enable_at_construction(self, buffer):
+        from .buffer import _bootstrap_all_gather
+
         error = None
         try:
             buffer._native._enable_fast_recovery(self.generation)
@@ -109,7 +187,6 @@ class Recovery:
 
     def resume(self, buffer, control_group=None):
         import torch
-        import torch.distributed as dist
 
         if not self.frozen:
             # A missing stop callback vetoes reuse even if stopping now succeeds.
@@ -134,20 +211,22 @@ class Recovery:
         if eligible and idle and getattr(buffer, "_failed_event_tensors", None) is None:
             try:
                 state = self.snapshot(buffer)
+                candidate = torch.tensor([state[k] for k in _VOTE_FIELDS], dtype=torch.int64, device="cpu")
                 if state["submitted_seq"] == state["completed_seq"]:
-                    candidate = torch.tensor([state[k] for k in _VOTE_FIELDS], dtype=torch.int64, device="cpu")
                     buffer._native._prepare_resume(self.generation, state["submitted_seq"])
-                    vote = candidate
+                vote = candidate
             except Exception:
                 logging.getLogger(__name__).exception("Failed to prepare recovery on EP rank %s", buffer.rank)
 
-        votes = torch.empty((size, len(_VOTE_FIELDS)), dtype=torch.int64, device="cpu")
-        dist.all_gather(list(votes.unbind()), vote, group=group)
-        if not _agree([dict(zip(_VOTE_FIELDS, row)) for row in votes.tolist()], size):
-            return False
+        votes = _gather(group, size, vote)
+        if _needs_rebuild([dict(zip(_VOTE_FIELDS, row)) for row in votes], size):
+            _rebuild(buffer, group)
+            logging.getLogger(__name__).info("EP rank %s resumed with rebuilt SHMEM instance", buffer.rank)
+            return True
 
         buffer._native._commit_resume()
         buffer._handle_token = object()
         buffer._host_wait_aborted = False
         self.frozen = self.refused = False
+        logging.getLogger(__name__).info("EP rank %s resumed with existing SHMEM instance", buffer.rank)
         return True

@@ -319,8 +319,8 @@ Global Clos 的 V1 `Buffer` 和 V2 `ElasticBuffer` 提供三个故障恢复接�
 | 接口 | 调用时机 | 结果 |
 |---|---|---|
 | `abort_host_wait()` | 停止新提交后，在各存活 rank 的停止线程调用 | 取消本地 notify 计数轮询。开启快速恢复时还会冻结提交并自动记录恢复轮次 |
-| `resume(control_group=None)` | 启用跟踪、原资源保留并已隔离旧访问时，由原 EP 全组调用。Gloo 默认复用原组，HCCL 须显式传入 CPU 控制组 | 全组返回 `True` 后可复用原 Buffer。返回 `False` 时保持冻结 |
-| `abort_local()` | 放弃复用或成员替换，确认安全清理后由旧实例持有者分别调用 | 单边释放本地实例。框架确认清理完成后，恢复组共同构造新 Buffer |
+| `resume(control_group=None)` | UCE 同成员恢复。启用跟踪、原资源保留并已隔离旧访问时由原 EP 全组调用 | 自动复用原通信域或在原 Python 对象内重建。成功返回 `True`，旧 handle 失效。无法安全恢复时抛出异常 |
+| `abort_local()` | ARF 成员替换或全组跳过自动恢复。确认可安全释放后由旧实例持有者分别调用 | 单边释放本地实例。框架确认清理完成后，恢复组共同构造新 Buffer |
 
 `abort_host_wait()` 不获取通信操作锁，不执行设备同步。正在轮询映射内存的 notify
 计数等待抛出 `deep_ep.NotifyWaitAborted`。没有取消时仍按原超时规则退出。
@@ -364,43 +364,52 @@ buf = deep_ep.ElasticBuffer(ep_group, num_bytes, machine_type="global_clos",
 # 框架先关闭旧任务提交。各 rank 均执行停止回调，包括当前没有轮询的 rank。
 buf.abort_host_wait()
 
-# 旧 Host 调用退出，框架确认满足复用前提后，全组选择同一条路径。
-if reuse_ep_gloo:  # 原组为 Gloo，健康且没有未完成或并发的集合通信
-    reused = buf.resume()
-else:  # HCCL 或框架选择了单独的 CPU 控制组
-    reused = buf.resume(control_group=ep_cpu_group)
-# 将结果交给框架的恢复控制器。全组成功返回后，丢弃旧输出和 handle，从 fresh dispatch 重新开始。
+# 旧 Host 调用已退出，平台已隔离旧访问并保留原资源，原 EP 组可用于初始化。
+if reuse_ep_gloo:  # 初始化使用健康、空闲的 Gloo 组
+    buf.resume()
+else:  # 使用 HCCL 初始化，或显式选择另一 CPU 控制组
+    buf.resume(control_group=ep_cpu_group)
+# buf 及上层对它的引用保持有效。全组成功后丢弃旧输出和 handle，从 fresh dispatch 重新开始。
 ```
 
 - 首次调用 `abort_host_wait()` 时，DeepEP 冻结本地通信提交并自动递增恢复轮次。
-  同一轮重复调用不再递增。成功复用后，下一次停止才会开启新一轮。业务无需传入轮次或预读记录。
-  即使没有 Host 轮询，也须在每个 rank 执行停止回调。遗漏任何成员会导致全组拒绝复用。
+  同一轮重复调用不再递增。复用后继续计数，重建后新实例从第 0 轮开始。
+  即使没有 Host 轮询，也须在每个 rank 执行停止回调。遗漏任何成员会使全组报错。
 - `resume()` 和 `resume(None)` 默认使用创建 Buffer 时传入的 Gloo 组。只有在框架确认该组健康、
   无未完成或并发的集合通信时才可复用。禁止在组状态未知时试探调用。显式传入的组始终优先。
 - 初始化使用 HCCL 等非 Gloo 后端时，必须显式传入支持 CPU `int64` 张量 `all_gather` 的进程组，
   例如预建的 Gloo 组。成员和顺序须与 EP 组一致。DeepEP 不自动建组，也不在表决失败后切换组。
   非 Gloo 初始化漏传参数、控制组不支持 CPU 或组大小不符时，在读取设备记录和表决前抛出
   `ValueError`。仅在确认全员均未进入表决时，才可统一纠正参数后再调用。
-- 框架须先停止旧任务提交、等待 Host 调用退出，并在控制面统一决定全组进入或跳过复用。
+- 框架须先停止旧任务提交、等待 Host 调用退出，并在控制面统一决定全组进入或跳过自动恢复。
   仅在平台的恢复流程能隔离旧访问（含 MTE 和远端 DMA）并保留原上下文、内存、通信流、
   SHMEM 实例和 UDMA 队列及链路时进入。发生设备重置、成员替换、链路异常或前提不明确时，
   全组跳过 `resume()` 和设备快照。禁止部分 rank 自行跳过投票。DeepEP 不执行设备隔离或链路探测。
+  由于重建将重新使用原 EP 进程组交换初始化信息，必须先恢复该组的通信能力，包括 HCCL。
+  显式 CPU 控制组只负责协调恢复，不能替换已失效的 EP 进程组。
 - Host 在提交 fresh/cached notify、dispatch 通信、独立 combine notify、combine 通信
   和显式 barrier 前登记序号。0 号 AIV 复用已有同步点，检查本代及前序，再更新独立的
   32 字节记录。fresh notify 的后续 prefix 读取及本地 handle、reduce 输出不在确认范围内。
   序号证明通信协议进度，不保证本轮输出可用。
 - `resume()` 先检查本地冻结状态、Slot 和失败事件，读取设备记录。提交序号与连续完成序号
-  相等时，Host 扩展复核原上下文、记录代号和序号。任一项失败时，该 rank 仍参与表决并否决复用。
-- 全组使用同一版本，通过一次 `all_gather` 交换固定长度的 CPU 张量。每个 rank 发送
-  7 个 `int64`，依次为 rank、组大小、Buffer 代号、恢复轮次、提交序号、连续完成序号和阶段顺序摘要。
-  只有成员顺序正确、全员准备成功且通信进度一致时，才清理旧 Host counts、清除取消标志、
-  使旧 handle 失效并解除冻结。原链路、工作区和通信计数保留。不要随 checkpoint 回滚通信计数。
-- 任一否决会使全组返回 `False` 并保持冻结。控制面异常或放行结果不明确时，框架必须
-  继续禁止提交。禁止用旧域 barrier、`destroy()` 或 `reinitialize()` 验证冻结实例；
-  旧访问已隔离且原上下文有效时可按下文执行 `abort_local()`，否则由框架协调重启。
+  相等时，Host 扩展复核原上下文、记录代号和序号。有效的未完成记录保留实际序号参与表决。
+  本地校验失败的 rank 提交否决记录。全组通过一次 CPU `all_gather` 交换 7 个 `int64`，
+  包括 rank、组大小、实例代号、恢复轮次、提交序号、连续完成序号和阶段顺序摘要。
+
+| 全组表决结果 | `resume()` 内部处理 |
+|---|---|
+| 同一实例及轮次，所有提交均已连续确认，提交序号和顺序摘要一致 | 复用原 SHMEM 实例、工作区、队列和通信计数。清理旧 Host counts 和取消标志。复用只需一次 CPU 表决 |
+| 同一实例及轮次，记录有效，但存在未完成阶段、提交序号或顺序摘要不一致 | 各 rank 单边释放旧实例，确认全部成功后按原配置重新初始化 SHMEM 和 UDMA，分配新代次。V2 仅对新实例执行初始化 barrier。全组确认就绪后开放通信 |
+| 成员顺序、实例代号或恢复轮次不一致，漏调停止，进度记录无效，读取或复核失败 | 抛出异常并保持冻结，不自动释放。若控制组通信或重建阶段失败，框架保持暂停，禁止部分 rank 自行重试或放行 |
+
+两条成功路径均返回 `True`，**不能把返回值赋给 `buf`**。重建额外汇总本地释放、运行时初始化及就绪结果。
+重建失败后，旧实例可能已释放，禁止回退到旧域或调用 `destroy()`、`reinitialize()` 探测。
+框架确认所有 rank 成功后再放行，丢弃旧 handle、Slot、图、事件及依赖旧工作区的张量或裸地址。
+首次 fresh dispatch 生成新 handle。持有同一个 Python Buffer 的上层模块无需替换对象引用。
+ARF 成员替换仍按下文显式释放并创建新 Buffer。
 
 **EP4 验证**　该用例以 HCCL 组初始化，显式传入 Gloo 控制组。在普通构建上使用 `--smoke` 验证连续两轮复用。仅 rank 0 重复调用
-`abort_host_wait()` 时轮次仍然一致。第三轮 rank 0 跳过停止回调，预期全组拒绝复用。
+`abort_host_wait()` 时轮次仍然一致。第三轮 rank 0 跳过停止回调，预期全组报错并保持冻结。
 完整注入仅在单独的测试构建启用。按项目要求准备 SDK 和依赖后，在干净构建目录执行
 
 ```bash
@@ -411,7 +420,7 @@ torchrun --standalone --nproc-per-node=4 tests/clos/source/ep4_fast_recovery.py 
 
 用例在真实 notify 首次读取映射计数时触发取消，连续两轮检查原地址复用、旧 handle 失效、
 fresh、cached 和 combine 精度。随后只抑制 rank 0 的一次 dispatch 完成记录，验证后续
-barrier 无法覆盖缺口、全组拒绝复用且另一个 Buffer 仍能通信。测试保留实际设备通信，
+barrier 无法覆盖缺口、原 Buffer 内自动重建、恢复后的通信精度、下一轮能再次复用并且另一个 Buffer 仍能通信。测试保留实际设备通信，
 不强停 kernel，不模拟设备硬件故障。测试构建仅用于注入，正式部署请重新构建普通版本。
 
 **EP4 真机中断验证**。仅在独占的四张可重启测试卡上运行。使用独立干净的构建目录，
@@ -431,25 +440,26 @@ timeout -k 15s 240s torchrun --standalone --nproc-per-node=4 --max-restarts=0 \
 
 | 阶段 | 中断位置 | 满足外部前提时的预期 |
 | --- | --- | --- |
-| `barrier`（仅 V2）、`cached_notify`、`combine_notify` | rank 0 暂停在同步前，其余 rank 进入同步窗口 | 拒绝复用 |
-| `notify_sync` | fresh 计数发布后、SHMEM 全卡同步前 | 拒绝复用 |
+| `barrier`（仅 V2）、`cached_notify`、`combine_notify` | rank 0 暂停在同步前，其余 rank 进入同步窗口 | 重建 |
+| `notify_sync` | fresh 计数发布后、SHMEM 全卡同步前 | 重建 |
 | `notify_tail` | notify 已确认、唤醒 Host 之前 | 复用 |
-| `dispatch_quiet`、`cached_quiet`、`combine_quiet` | 已收到对端标志、本核尚未调用最终 quiet | 拒绝复用 |
-| `dispatch_split` | rank 0 在 dispatch 确认前，其余 rank 在确认后 | 全组拒绝复用 |
+| `dispatch_quiet`、`cached_quiet`、`combine_quiet` | 已收到对端标志、本核尚未调用最终 quiet | 重建 |
+| `dispatch_split` | rank 0 在 dispatch 确认前，其余 rank 在确认后 | 全组重建 |
 | `dispatch_tail`、`combine_tail` | 通信确认后，当前通信 kernel 尚未返回 | 复用 |
 
 以下选项仅控制真机测试脚本是否进入恢复流程。该脚本以 Gloo 组初始化，使用 `buf.resume()`
 复用原组。另建的 Gloo 组仅用于测试协调和结果检查。
 
 - 未选择恢复模式时仅验证停卡、重启和探针命中。全组跳过通信进度读取和复用投票，
-  记录 `INCONCLUSIVE`。该结果不计入拒绝复用通过项。
-- `--experimental-resume` 仅用于独占、可重启的测试设备。实验假定平台满足复用前提，
-  检查实际通信序号及全组决策。拒绝后检查冻结状态，随后退出测试进程，不清理未确认安全的旧实例。
+  记录 `INCONCLUSIVE`。该结果不计入自动恢复通过项。
+- `--experimental-resume` 仅用于独占、可重启的测试设备。实验假定旧访问已隔离、原资源保留，
+  通信缺口会触发真实单边释放和重建。实验结果无法证明平台在真实故障下满足这些前提。
 - 仅当平台已保证旧访问隔离和原资源保留时使用 `--confirm-fenced-and-preserved`。
-  该模式在确认拒绝复用后调用 `abort_local()`。停止、重启或本地同步成功均不足以单独证明这些条件。
+  停止、重启或本地同步成功均不足以单独证明这些条件。
 
-成功复用时核对原工作区、通信流与旧 handle 失效，并以两组新输入验证 fresh、cached 和
-combine。任一 rank 未命中窗口、证据不完整或控制面异常均不能算通过。逐例检查进程退出和卡状态。
+23 个窗口中预计 8 项复用、15 项重建。复用核对原工作区和通信流，重建检查新 native 和新代次，
+地址可被分配器复用。两条路径都检查原 Buffer 引用、旧 handle 失效和两组新输入的 fresh、cached、
+combine 精度。任一 rank 未命中窗口、证据不完整或控制面异常均不能算通过。
 
 探针仅由每个 rank 的 0 号 AIV 写本进程独立映射的 64 字节 Host 内存。
 进入和离开各占对齐的 32 字节，携带阶段、序号及其反码。复用 notify 已排空的

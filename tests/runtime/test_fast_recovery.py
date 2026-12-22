@@ -18,7 +18,7 @@ import pytest
 def test_stop_windows_and_votes():
     root = Path(__file__).resolve().parents[2]
     script = runpy.run_path(str(root / "tests/clos/source/ep4_stop_device.py"))
-    agree = runpy.run_path(str(root / "deep_ep/backends/direct/_recovery.py"))["_agree"]
+    needs_rebuild = runpy.run_path(str(root / "deep_ep/backends/direct/_recovery.py"))["_needs_rebuild"]
     for phase in script["PHASES"]:
         votes = []
         for rank in range(4):
@@ -47,7 +47,7 @@ def test_stop_windows_and_votes():
             )
         if phase == "dispatch_split":
             assert [s["completed_seq"] for s in votes] == [8, 9, 9, 9]
-        assert bool(agree(votes, 4)) == (phase in script["REUSABLE"])
+        assert needs_rebuild(votes, 4) == (phase not in script["REUSABLE"])
 
 
 @pytest.mark.parametrize("failure", ["none", "self", "peer", "unknown", "restart"])
@@ -78,7 +78,9 @@ def test_stop_device_coordination(failure):
     assert events == expected
 
 
-@pytest.mark.parametrize("fault", ["none", "no_counts", "wrong_count", "wrong_vote", "partial_golden", "launcher"])
+@pytest.mark.parametrize(
+    "fault", ["none", "no_counts", "wrong_count", "wrong_vote", "partial_golden", "stale_runtime", "launcher"]
+)
 def test_stop_suite_gates_on_both_idle_controls(monkeypatch, tmp_path, fault):
     script = runpy.run_path(str(Path(__file__).resolve().parents[1] / "clos/source/ep4_stop_device.py"))
     seen = []
@@ -91,24 +93,31 @@ def test_stop_suite_gates_on_both_idle_controls(monkeypatch, tmp_path, fault):
         case = Path(command[command.index("--rank-logs") + 1])
         reuse = phase in script["REUSABLE"]
         for rank in range(4):
-            bad = (api, phase, rank) == ("v1", "idle", 3)
+            target_phase = "notify_sync" if fault == "stale_runtime" else "idle"
+            bad = (api, phase, rank) == ("v1", target_phase, 3)
             if bad and fault == "launcher":
                 raise subprocess.CalledProcessError(1, command)
             target = script["window_for"](phase, rank, 7 if api == "v2" else 6)
-            state = dict(submitted_seq=target.submitted, completed_seq=target.completed)
+            state = dict(generation=12, submitted_seq=target.submitted, completed_seq=target.completed)
             if bad and fault == "wrong_count":
                 state["completed_seq"] -= 1
             records = [dict(event="stop_device", ok=True), dict(event="restart_device", ok=True)]
             if not bad or fault != "no_counts":
                 records.append(dict(event="frozen", state=state))
             records.append(dict(event="resume", reused=False if bad and fault == "wrong_vote" else reuse))
-            if reuse:
-                records.append(dict(event="reuse_checked", old_handle_rejected=True))
-                records.append(dict(event="golden_pass", delta=4.0))
-                if not bad or fault != "partial_golden":
-                    records.append(dict(event="golden_pass", delta=8.0))
-            verdict = "EXPERIMENTAL_PASS_REUSED" if reuse else "EXPERIMENTAL_PASS_REFUSED"
-            records.append(dict(event=verdict, frozen=not reuse))
+            records.append(
+                dict(
+                    event="runtime_checked",
+                    same_buffer=True,
+                    old_handle_rejected=True,
+                    generation=12 if reuse or (bad and fault == "stale_runtime") else 13,
+                )
+            )
+            records.append(dict(event="golden_pass", delta=4.0))
+            if not bad or fault != "partial_golden":
+                records.append(dict(event="golden_pass", delta=8.0))
+            verdict = "EXPERIMENTAL_PASS_REUSED" if reuse else "EXPERIMENTAL_PASS_REBUILT"
+            records.append(dict(event=verdict, reused=reuse))
             with (case / f"rank-{rank}.jsonl").open("x", encoding="utf-8") as log:
                 for record in records:
                     print(json.dumps(dict(api=api, phase=phase, rank=rank, mode="experimental", **record)), file=log)
@@ -120,7 +129,7 @@ def test_stop_suite_gates_on_both_idle_controls(monkeypatch, tmp_path, fault):
     else:
         with pytest.raises(subprocess.CalledProcessError if fault == "launcher" else RuntimeError):
             script["run_suite"](tmp_path / "suite")
-        assert len(seen) == 2
+        assert len(seen) == (4 if fault == "stale_runtime" else 2)
     assert seen[:2] == [("v2", "idle"), ("v1", "idle")]
 
 
@@ -287,6 +296,163 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
     enabled.abort_local()
 
 
+@pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+@pytest.mark.parametrize(
+    "failure",
+    ["none", "release", "peer_release", "construct", "enable", "peer_setup", "peer_ready", "lost_ready", "trace"],
+)
+def test_resume_rebuild_in_place(monkeypatch, api, failure):
+    """Run the actual constructors and teardown with a simulated EP and device."""
+    dist = pytest.importorskip("torch.distributed")
+    from deep_ep.backends.direct import api as public, buffer, elastic
+    from deep_ep.utils import kernel_trace
+
+    v1 = api == "Buffer"
+    backend = buffer if v1 else elastic
+    group = object()
+    stream = SimpleNamespace(synchronize=lambda: None)
+    calls, releases, barriers, preparations, commits = [], [], [], [], []
+    stages = 0
+    ready_stage = 2 if v1 else 3
+    traces = []
+
+    def attach(*args, **kwargs):
+        if failure == "trace" and traces:
+            raise RuntimeError("trace session failed")
+        traces.append(object())
+        return None, traces[-1]
+
+    monkeypatch.setattr(kernel_trace, "_recorder_enabled", lambda: failure in ("none", "trace"))
+    monkeypatch.setattr(kernel_trace, "attach_trace_session", attach)
+    monkeypatch.setattr(backend, "load_native_module", lambda: None)
+    monkeypatch.setattr(backend, "_resolve_group_or_comm", lambda group, comm: (0, 4, group))
+    monkeypatch.setattr(backend, "get_global_comm_stream", lambda: stream)
+    monkeypatch.setattr(backend, "_prepare_shmem_bootstrap", lambda *a, **kw: ([len(calls)], "ep"))
+    monkeypatch.setattr(buffer, "_bootstrap_all_gather", lambda *args: [args[-1]] * 4)
+    monkeypatch.setattr(buffer, "_is_capturing", lambda: False)
+    monkeypatch.setattr(elastic, "_validate_group_consensus", lambda *args: None)
+    monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
+    monkeypatch.setattr(dist, "get_world_size", lambda _: 4)
+
+    def gather(out, value, group):
+        nonlocal stages
+        assert group is buf.group
+        if value.numel() == 7:
+            for rank, part in enumerate(out):
+                part.copy_(value)
+                part[0] = rank
+                if rank == 3 and interrupt:
+                    part[5] -= 1
+            return
+        stages += 1
+        assert buf._recovery.frozen and buf._host_wait_aborted
+        if failure == "lost_ready" and stages == ready_stage:
+            raise TimeoutError("lost vote")
+        for part in out:
+            part.copy_(value)
+        if stages == {"peer_release": 1, "peer_setup": 2, "peer_ready": ready_stage}.get(failure):
+            out[2].zero_()
+
+    def native(*args):
+        if calls and failure == "construct":
+            raise RuntimeError("bootstrap failed")
+        calls.append(args)
+
+        def release():
+            releases.append(instance)
+            if failure == "release":
+                raise RuntimeError("release failed")
+
+        def enable(generation):
+            if len(calls) > 1 and failure == "enable":
+                raise RuntimeError("enable failed")
+            instance.generation = generation
+
+        instance = SimpleNamespace(
+            _enable_fast_recovery=enable,
+            _freeze=lambda: setattr(instance, "frozen", True),
+            _recovery_state=lambda: (instance.generation, 3, 3, 77, False),
+            _prepare_resume=lambda *args: preparations.append(instance),
+            _commit_resume=lambda: commits.append(instance),
+            num_device_aiv=lambda: 64,
+            local_abort_started=lambda: True,
+            abort_local=release,
+            destroy=lambda: pytest.fail("collective destroy on the old runtime"),
+        )
+        return instance
+
+    def barrier(owner, use_comm_stream, with_cpu_sync):
+        assert use_comm_stream and with_cpu_sync
+        if barriers:
+            assert owner._destroyed and owner._recovery.frozen
+            assert stages % (ready_stage + 1) == 2 and owner._native is not barriers[-1]
+        barriers.append(owner._native)
+
+    monkeypatch.setattr(dist, "all_gather", gather)
+    monkeypatch.setattr(backend, "get_native_class", lambda _: native)
+    monkeypatch.setattr(elastic.ElasticBuffer, "_barrier_impl", barrier)
+    buf = getattr(public, api)(
+        group,
+        num_bytes=128 << 20,
+        transport="udma",
+        explicitly_destroy=True,
+        enable_fast_recovery=True,
+        shmem_init_timeout_secs=123,
+    )
+    alias, lock = buf, buf._lifecycle_lock
+    buf.machine_type = "global_clos"
+    for attempt in (1, 2):
+        old, token = buf._native, buf._handle_token
+        if v1:
+            old_slot = buf._slot
+            old_handle = buffer._V1Handle((), buf)
+        else:
+            old_handle = elastic.EPHandle.__new__(elastic.EPHandle)
+            old_handle._buffer_token = token
+        interrupt = True
+        buf.abort_host_wait()
+        if failure != "none":
+            with pytest.raises((RuntimeError, TimeoutError), match="Buffer rebuild failed|lost vote"):
+                buf.resume()
+            assert not commits and buf._recovery.refused and buf._host_wait_aborted
+            with pytest.raises(RuntimeError):
+                alias.get_comm_stream()
+            assert len(calls) == (1 if failure in ("release", "peer_release", "construct") else 2)
+            if failure in ("peer_setup", "peer_ready", "lost_ready", "trace"):
+                assert buf._native.frozen
+                assert (buf._slot._native_resources if v1 else buf.runtime) is None
+            if failure == "enable":
+                assert buf._native is None and len(releases) == 2
+            if failure not in ("lost_ready", "peer_ready", "trace"):
+                assert len(barriers) == int(not v1)
+            return
+
+        assert alias.resume() is True
+        assert buf is alias and buf._lifecycle_lock is lock and buf._native is not old
+        assert buf.get_comm_stream() is stream and buf.machine_type == "global_clos"
+        assert len(traces) == attempt + 1 and buf._trace_session is traces[-1]
+        assert buf._recovery.generation == buf._native.generation != old.generation
+        assert buf._recovery.round == 0 and not buf._locally_aborted
+        assert buf._handle_token is not token and releases[-1] is old and preparations[-1] is old
+        assert calls[-1][7] != calls[0][7] and calls[-1][:7] + calls[-1][8:] == calls[0][:7] + calls[0][8:]
+        if v1:
+            assert buf._slot.owner is buf and buf._slot._native_resources is buf._native
+            with pytest.raises(ValueError, match="different Buffer"):
+                buf._validate_slot(old_slot)
+            with pytest.raises(ValueError, match="current V1 handle"):
+                buffer._validate_v1_owner(buf, old_handle)
+        else:
+            assert buf.runtime is buf._native is barriers[-1]
+            with pytest.raises(ValueError, match="different ElasticBuffer"):
+                buf._validate_handle(old_handle)
+        # The very next recovery can take the fast path on the new generation.
+        interrupt = False
+        buf.abort_host_wait()
+        assert buf.resume() is True and commits[-1] is buf._native
+        assert stages == attempt * (ready_stage + 1) and len(releases) == len(commits) == attempt
+    buf.abort_local()
+
+
 @pytest.mark.parametrize(
     "backend,config,valid",
     [
@@ -327,6 +493,9 @@ def test_explicit_cpu_control_group(monkeypatch, backend, config, valid):
         "hccl_ep",
         "gap",
         "all_gap",
+        "invalid_completed",
+        "gap_wrong_round",
+        "gap_read_error",
         "order",
         "offset",
         "stale",
@@ -348,7 +517,7 @@ def test_explicit_cpu_control_group(monkeypatch, backend, config, valid):
 def test_ep4_vote(monkeypatch, case):
     torch = pytest.importorskip("torch")
     dist = pytest.importorskip("torch.distributed")
-    from deep_ep.backends.direct import buffer
+    from deep_ep.backends.direct import _recovery, buffer
     from deep_ep.backends.direct._lifecycle import BufferLifecycle
 
     # Four independent in-process control participants. No SHMEM or HCCL calls.
@@ -356,14 +525,26 @@ def test_ep4_vote(monkeypatch, case):
     messages = [None] * 4
     ep, control, wrong_size = object(), object(), object()
     expected_group = ep if case in ("default_gloo", "explicit_ep") else control
-    success = case in ("ready", "default_gloo", "explicit_ep", "hccl_ep")
+    reuse = case in ("ready", "default_gloo", "explicit_ep", "hccl_ep")
+    rebuild = case in ("gap", "all_gap", "order", "offset")
+    success = reuse or rebuild
+    rebuilt = []
+
+    def replace_runtime(obj, group):
+        assert group is expected_group and obj._recovery.frozen and obj._recovery.refused
+        rebuilt.append(worker.rank)
+        worker.bootstrapped = False
+        obj._enable_recovery()
+        obj._host_wait_aborted = False
+
+    monkeypatch.setattr(_recovery, "_rebuild", replace_runtime)
 
     def gather(out, value, group):
         assert group is expected_group and len(out) == 4
         assert value.device.type == "cpu" and value.dtype == torch.int64 and value.shape == (7,)
         worker.gathers += 1
         assert worker.gathers == 1
-        assert (value[0].item() >= 0) == worker.prepared
+        assert (value[0].item() >= 0 and value[4].item() == value[5].item()) == worker.prepared
         messages[worker.rank] = value
         rendezvous.wait()
         if case == "lost_vote":
@@ -382,7 +563,7 @@ def test_ep4_vote(monkeypatch, case):
     def bootstrap(*args):
         if not worker.bootstrapped:
             worker.bootstrapped = True
-            return [123, None, None, None]
+            return [123 + int(worker.rank in rebuilt), None, None, None]
         return [None] * 4
 
     monkeypatch.setattr(buffer, "_bootstrap_all_gather", bootstrap)
@@ -400,9 +581,10 @@ def test_ep4_vote(monkeypatch, case):
 
         def read():
             reads.append(rank)
-            if rank == 0 and case == "read_error":
+            if (rank == 0 and case == "read_error") or (rank == 3 and case == "gap_read_error"):
                 raise RuntimeError("lost record")
-            completed = submitted - int(case == "all_gap" or (rank == 0 and case == "gap"))
+            gap = case == "all_gap" or (rank == 0 and case in ("gap", "gap_read_error", "gap_wrong_round"))
+            completed = submitted - int(gap) + int(case == "invalid_completed" and rank == 1)
             digest = 9 + (1 << 60) if rank == 0 and case == "order" else 9
             generation = 124 if rank == 0 and case == "stale" else obj._recovery.generation
             return generation, submitted, completed, digest, True
@@ -432,6 +614,7 @@ def test_ep4_vote(monkeypatch, case):
         obj._enable_recovery()
         if rank == 0 and case == "generation":
             obj._recovery.generation += 1
+        old_generation = obj._recovery.generation
         token = obj._handle_token
         if rank == 0 and case == "duplicate":
             obj.rank = 1
@@ -442,6 +625,8 @@ def test_ep4_vote(monkeypatch, case):
         if rank == 0 and case == "other_process":
             obj._recovery.pid += 1
         # No public round parameter. Inject a diverging history to exercise the vote.
+        if rank == 3 and case == "gap_wrong_round":
+            obj._recovery.round = 1
         if rank == 0 and case in ("round", "oversized_round"):
             obj._recovery.round = 1 if case == "round" else (1 << 63) - 1
         missed = rank == 0 and case in ("not_frozen", "missed_and_freeze_error")
@@ -465,10 +650,13 @@ def test_ep4_vote(monkeypatch, case):
             with pytest.raises(TimeoutError):
                 obj.resume(control)
             assert obj._recovery.refused
+        elif not success:
+            with pytest.raises(RuntimeError, match="recovery vote"):
+                obj.resume(control_group=expected_group)
         elif case == "default_gloo":
             assert obj.resume()
         else:
-            assert obj.resume(control_group=expected_group) == success
+            assert obj.resume(control_group=expected_group) is True
         assert worker.gathers == 1
         freeze_failed = rank == 0 and case in ("freeze_error", "missed_and_freeze_error")
         assert cancellations == ([rank] if freeze_failed else [])
@@ -476,24 +664,35 @@ def test_ep4_vote(monkeypatch, case):
             assert not reads
         else:
             assert reads == [rank]
-        no_prepare = case == "all_gap" or (rank == 0 and case in ("read_error", "stale", "gap", "oversized_round"))
-        assert preparations == ([] if not reads or no_prepare else [(obj._recovery.generation, submitted)])
-        assert commits == ([rank] if success else [])
+        no_prepare = (
+            case == "all_gap"
+            or (
+                rank == 0
+                and case in ("read_error", "stale", "gap", "gap_wrong_round", "gap_read_error", "oversized_round")
+            )
+            or (rank == 3 and case == "gap_read_error")
+            or (rank == 1 and case == "invalid_completed")
+        )
+        assert preparations == ([] if not reads or no_prepare else [(old_generation, submitted)])
+        assert (obj._recovery.generation != old_generation) == rebuild
+        assert commits == ([rank] if reuse else [])
         assert obj._recovery.frozen == (not success)
         assert obj._host_wait_aborted == (not success)
         assert (obj._handle_token is token) == (not success)
         if success:
-            assert obj._recovery.round == 1
+            assert obj._recovery.round == int(reuse)
             obj.abort_host_wait()
             obj.abort_host_wait()
-            assert obj._get_recovery_state()["recovery_id"] == 2
-        elif case == "gap":
+            assert obj._get_recovery_state()["recovery_id"] == 1 + int(reuse)
+        elif case == "prepare_error":
             # A retry on the same frozen round must not re-read device state.
             obj.abort_host_wait()
             assert obj._recovery.round == 1
             worker.gathers, worker.prepared = 0, False
-            assert not obj.resume(control)
+            with pytest.raises(RuntimeError, match="unsafe recovery vote"):
+                obj.resume(control)
             assert worker.gathers == 1 and reads == [rank] and not commits and obj._recovery.frozen
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(run, range(4)))
+    assert sorted(rebuilt) == (list(range(4)) if rebuild else [])

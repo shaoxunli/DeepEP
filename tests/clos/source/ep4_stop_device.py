@@ -100,7 +100,7 @@ def run_suite(output):
 
 def verify_evidence(events, api, phase, rank):
     expected_reuse = phase in REUSABLE
-    verdict = "EXPERIMENTAL_PASS_REUSED" if expected_reuse else "EXPERIMENTAL_PASS_REFUSED"
+    verdict = "EXPERIMENTAL_PASS_REUSED" if expected_reuse else "EXPERIMENTAL_PASS_REBUILT"
     if (
         not events
         or events[-1]["event"] != verdict
@@ -112,16 +112,18 @@ def verify_evidence(events, api, phase, rank):
         raise RuntimeError(f"incomplete stop/restart for {api} {phase} rank {rank}")
     states = [e["state"] for e in events if e["event"] == "frozen"]
     votes = [e["reused"] for e in events if e["event"] == "resume"]
-    handles = [e["old_handle_rejected"] for e in events if e["event"] == "reuse_checked"]
+    checked = [e for e in events if e["event"] == "runtime_checked"]
     golden = [e["delta"] for e in events if e["event"] == "golden_pass"]
     counts = [(s["submitted_seq"], s["completed_seq"]) for s in states]
     target = window_for(phase, rank, int(api == "v2") + 6)
     if (
         counts != [(target.submitted, target.completed)]
         or votes != [expected_reuse]
-        or handles != ([True] if expected_reuse else [])
-        or (not expected_reuse and events[-1].get("frozen") is not True)
-        or golden != ([4.0, 8.0] if expected_reuse else [])
+        or len(checked) != 1
+        or checked[0].get("same_buffer") is not True
+        or checked[0].get("old_handle_rejected") is not True
+        or (checked[0]["generation"] == states[0]["generation"]) != expected_reuse
+        or golden != [4.0, 8.0]
     ):
         raise RuntimeError(f"incomplete evidence for {api} {phase} rank {rank}: {counts=} {votes=} {golden=}")
     return counts[0]
@@ -223,9 +225,7 @@ def run(args):
     import torch.distributed as dist
     import torch_npu
 
-    from deep_ep.errors import NotifyWaitAborted
-    from ep4_fast_recovery import ep4_case
-    import test_multi_buffer as checks
+    from ep4_fast_recovery import check_old_handle, ep4_case
 
     rank, device = int(os.environ["RANK"]), int(os.environ["LOCAL_RANK"])
     phase = args.phase
@@ -268,6 +268,7 @@ def run(args):
         raise RuntimeError("all four ranks must select the same API, stop phase and recovery mode")
     cfg, create, check_pair = ep4_case(args.api, dist.group.WORLD, rank)
     buf = create(enable_fast_recovery=True, combine_notify=True)
+    alias = buf
     native = buf._native
     address, stream = native.get_workspace_ptr(), buf.get_comm_stream()
     stream_address = stream.npu_stream
@@ -335,60 +336,50 @@ def run(args):
         and stream.npu_stream == stream_address
         and torch.npu.current_device() == device
     )
-    # A rejection must be attributable to the expected gap, not a different
-    # group, incarnation or operation order.
+    # Attribute a rebuild to the intended gap in this exact generation.
     signatures = gather((generation, state["order_digest"], state["submitted_seq"]) if valid else None)
     if None in signatures or len(set(signatures)) != 1:
         raise AssertionError(f"unexpected recovery state or resource identity: {signatures}")
     start = time.monotonic()
     # The EP group itself is idle Gloo. The other group only coordinates test probes.
-    reused = buf.resume()
-    emit("resume", reused=reused, elapsed_ms=1000 * (time.monotonic() - start))
+    if buf.resume() is not True:
+        raise AssertionError("resume did not complete")
+    elapsed_ms = 1000 * (time.monotonic() - start)
+    reused = alias._native is native
+    emit("resume", reused=reused, elapsed_ms=elapsed_ms)
     if gather(reused) != [phase in REUSABLE] * 4:
         raise AssertionError("unexpected or inconsistent EP4 reuse decision")
-    if not reused:
-        # Test a local guard. A broken guard must not submit an old-domain barrier.
-        try:
-            buf.get_comm_stream()
-        except NotifyWaitAborted:
-            pass
-        else:
-            raise AssertionError("refused Buffer is no longer frozen")
-        if mode == "experimental":
-            # Do not finalize or abort an unverified, interrupted domain.
-            # Leave the frozen Buffer intact until its disposable worker exits.
-            emit("EXPERIMENTAL_PASS_REFUSED", reused=False, frozen=True)
-            dist.barrier(group=control)
-            os._exit(0)
-        dist.barrier(group=control)
-        buf.abort_local()
-        verdict = "PASS_REFUSED"
-    else:
-        if (
-            buf._native is not native
-            or native.get_workspace_ptr() != address
-            or buf.get_comm_stream() is not stream
-            or stream.npu_stream != stream_address
-        ):
-            raise AssertionError("recovery replaced the runtime, workspace or communication stream")
-        try:
-            checks.dispatch(buf, cfg, rank, handle=warm[3])
-        except ValueError as exc:
-            expected = "current V1 handle" if args.api == "v1" else "different ElasticBuffer"
-            if expected not in str(exc):
-                raise
-        else:
-            raise AssertionError("old handle accepted")
-        emit("reuse_checked", workspace=address, stream=stream_address, old_handle_rejected=True)
-        dist.barrier(group=control)
-        for delta in (4.0, 8.0):
-            start = time.monotonic()
-            check_pair(buf, delta)
-            torch.npu.synchronize()
-            emit("golden_pass", delta=delta, elapsed_ms=1000 * (time.monotonic() - start))
-        dist.barrier(group=control)
-        buf.destroy()
-        verdict = "EXPERIMENTAL_PASS_REUSED" if mode == "experimental" else "PASS_REUSED"
+    new_generation = alias._recovery.generation
+    generations = gather(new_generation)
+    if len(set(generations)) != 1 or (generation == new_generation) != reused:
+        raise AssertionError(f"unexpected recovery generations {generations}")
+    current_address = alias._native.get_workspace_ptr()
+    current_stream = alias.get_comm_stream()
+    if buf is not alias or not current_address:
+        raise AssertionError("original Buffer is not ready")
+    # A rebuilt heap can be allocated at exactly the old address.
+    if reused and (current_address != address or current_stream is not stream or stream.npu_stream != stream_address):
+        raise AssertionError("reuse changed workspace or communication stream")
+    check_old_handle(alias, cfg, rank, warm[3])
+    emit(
+        "runtime_checked",
+        same_buffer=alias is buf,
+        generation=new_generation,
+        workspace=current_address,
+        stream=current_stream.npu_stream,
+        old_handle_rejected=True,
+    )
+    dist.barrier(group=control)
+    for delta in (4.0, 8.0):
+        start = time.monotonic()
+        check_pair(alias, delta)
+        torch.npu.synchronize()
+        emit("golden_pass", delta=delta, elapsed_ms=1000 * (time.monotonic() - start))
+    dist.barrier(group=control)
+    buf.destroy()
+    verdict = "PASS_REUSED" if reused else "PASS_REBUILT"
+    if mode == "experimental":
+        verdict = "EXPERIMENTAL_" + verdict
 
     del pending
     dist.barrier(group=control)

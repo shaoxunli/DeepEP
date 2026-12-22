@@ -49,6 +49,9 @@ def raise_if_notify_aborted(buffer, error):
 
 
 class BufferLifecycle:
+    # Only V2 has a device barrier after creating its new runtime.
+    _sync_rebuilt_runtime = None
+
     @property
     def enable_fast_recovery(self) -> bool:
         return getattr(self, "_recovery", None) is not None
@@ -56,7 +59,9 @@ class BufferLifecycle:
     def _enable_recovery(self):
         from ._recovery import Recovery
 
-        self._recovery = Recovery(self)
+        recovery = Recovery(self)
+        recovery.enable_at_construction(self)
+        self._recovery = recovery
         self._handle_token = object()
 
     def _require_recovery(self):
@@ -77,11 +82,18 @@ class BufferLifecycle:
 
     @exclusive
     def resume(self, control_group=None) -> bool:
-        """Vote once on reusing a frozen Buffer over a healthy CPU process group.
+        """Resume this Buffer in place, rebuilding interrupted communication if needed.
 
         Omit control_group to reuse an idle Gloo EP group. For HCCL and
         other EP backends, pass an explicit group supporting CPU int64
         all_gather. All ranks must select the same group in EP rank order.
+        The original EP group must also be operational for a new bootstrap.
+
+        Matching completed boundaries reuse the runtime after one vote. A gap
+        or divergent progress triggers local teardown and collective construction
+        of a new runtime in the same Python object. Both paths return True and
+        invalidate old handles. Unsafe votes or rebuild failures raise and
+        leave the Buffer closed. Discard old device pointers, events and graphs.
 
         Every rank must first call abort_host_wait(), even if idle.
         All ranks must agree to enter before calling. Join old host calls and use
